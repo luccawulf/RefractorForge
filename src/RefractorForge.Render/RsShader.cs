@@ -38,6 +38,9 @@ public sealed class RsShaderSet
         /// <summary><c>selfillum r g b</c>: light the surface carries of its own. On a mesh without a tangent frame
         /// it joins the two lights in the vertex colour, under the lightmap (measured - see EngineLight.Lights).</summary>
         public Vector3 SelfIllum { get; init; }
+        /// <summary><c>materialAmbient r g b</c> (1 when unstated): what scales the level's ambient on an object with no
+        /// lightmap. BfVietnam's vegetation sets .4 beside a diffuse of .5 and a selfillum of .3.</summary>
+        public Vector3 Ambient { get; init; } = Vector3.One;
     }
 
     private readonly Dictionary<string, MaterialShader> _byName = new(StringComparer.OrdinalIgnoreCase);
@@ -96,6 +99,7 @@ public sealed class RsShaderSet
         float? alphaRef = null; bool gloss = false; float? opacity = null; bool depthWrite = true;
         bool twoSided = false, unlit = false, additive = false;
         Vector3 selfIllum = Vector3.Zero;
+        Vector3 ambient = Vector3.One;
 
         foreach (var line in Statements(text))
         {
@@ -106,14 +110,14 @@ public sealed class RsShaderSet
                 curName = q.Count > 0 ? q[0] : null;
                 curTex = null; diffuse = Vector3.One; fade = false; transp = false; alphaRef = null;
                 gloss = false; opacity = null; depthWrite = true;
-                twoSided = false; unlit = false; additive = false; selfIllum = Vector3.Zero;
+                twoSided = false; unlit = false; additive = false; selfIllum = Vector3.Zero; ambient = Vector3.One;
             }
             else if (line.StartsWith("{")) inBlock = true;
             else if (line.StartsWith("}"))
             {
                 if (curName is not null)
                     set._byName[curName] = new MaterialShader(curName, curTex, diffuse, fade, transp, alphaRef,
-                                                             gloss, opacity, depthWrite, twoSided, unlit, additive) { SelfIllum = selfIllum };
+                                                             gloss, opacity, depthWrite, twoSided, unlit, additive) { SelfIllum = selfIllum, Ambient = ambient };
                 inBlock = false; curName = null;
             }
             else if (inBlock && curName is not null)
@@ -131,6 +135,15 @@ public sealed class RsShaderSet
                         float.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var g) &&
                         float.TryParse(p[3].TrimEnd(';'), NumberStyles.Float, CultureInfo.InvariantCulture, out var b))
                         diffuse = new Vector3(r, g, b);
+                }
+                else if (line.StartsWith("materialAmbient", StringComparison.OrdinalIgnoreCase))
+                {
+                    var p = line.Split("//")[0].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                    if (p.Length >= 4 &&
+                        float.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var ar) &&
+                        float.TryParse(p[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ag) &&
+                        float.TryParse(p[3].TrimEnd(';'), NumberStyles.Float, CultureInfo.InvariantCulture, out var ab))
+                        ambient = new Vector3(ar, ag, ab);
                 }
                 else if (Keyword(line).TrimEnd(';').Equals("selfillum", StringComparison.OrdinalIgnoreCase))
                 {

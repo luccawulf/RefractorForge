@@ -335,8 +335,8 @@ Two things found on the first full level (Operation Flaming Dart):
   only distant ones showed their lightmaps. Copies now get `lightingSpecular false` and lose `normalmap` and
   `highEndPerPixel`.
 - 864 MB of 24-bit lightmaps (288 at 1024 px) ran the client out of memory while loading (null effect from
-  `effects/particles.fx` at 2 GB). The bake holds 24-bit maps to 500 MB (`LightmapBudget`): colourless maps go back to
-  8-bit, the largest of the rest are halved. 500 MB is a working value, not a measured ceiling.
+  `effects/particles.fx` at 2 GB). The bake holds 24-bit maps to 750 MB (`LightmapBudget`): colourless maps go back to
+  8-bit, the largest of the rest are halved. 750 MB (raised from 500 on 2026-11-29) is a working value, not a measured ceiling: it is 87 % of the 864 MB that crashed.
 
 ## Battlefield 1942 (measured 2026-11-28, calibration levels rf_calib42 and rf_calib42t)
 
@@ -364,7 +364,7 @@ What follows from it (`EngineLight.Bf1942`, `ObjectLightmapBaker.Physical.Bf1942
 - `diffuseColor`, `ambientColor` and `globalAmbientColor` matter only to what has no lightmap - props without an
   unwrap, soldiers, vehicles, trees. The bake sets the pair closest to the open daylight (written at half of what the
   screen shows) and shares the ambient between the two keys in the level's existing proportion.
-- The same 500 MB budget holds the 24-bit maps; BF1942's own ceiling has not been measured.
+- The same 750 MB budget holds the 24-bit maps; BF1942's own ceiling has not been measured.
 
 Not yet known: whether the game darkens the terrain at draw time from `LightmapShadowBits.lsb` (the calibration
 levels had it cleared).

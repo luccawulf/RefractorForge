@@ -535,6 +535,7 @@ uniform int uGame; uniform vec3 uGSun; uniform vec3 uGBack; uniform vec3 uGAmb;
 uniform int uBf42;
 uniform int uVertexLit;                                   // the mesh has no tangent frame: the game draws it fixed-function
 uniform vec3 uMatDif; uniform vec3 uSelfIllum;            // the part's materialDiffuse and selfillum (1 / 0 for an ordinary material)
+uniform vec3 uMatAmb;                                     // the part's materialAmbient (1 for an ordinary material)
 uniform float uLightCut;                                  // how much of the two lights an unlightmapped object LOSES in terrain shadow (0 = none)
 // ---- Placed lights -------------------------------------------------------------------------------
 // Refractor cannot render dynamic point lights (a frame capture of the running game shows thousands of
@@ -671,8 +672,14 @@ void main(){
             // In terrain shadow the game leaves an object with no lightmap only a share of the two lights - the
             // ambient whole (EngineLight.StaticShare).
             two *= 1.0 - uLightCut;
-            if (uAlphaTest==1) two = (uGSun + uGBack) * 0.3 * (1.0 - uLightCut) + vec3(0.35);
-            c = base * uTint * min(two + uGAmb, vec3(1.0));
+            // The game's own formula for an object with no lightmap (EngineLight.Dynamic, measured):
+            //   saturate(materialDiffuse x the two lights + materialAmbient x ambientColor + selfillum).
+            // The material's three numbers were left out, so every object whose .rs changes them - BfVietnam's palms
+            // and trees are diffuse .5, ambient .4, selfillum .3 - was drawn about twice too bright on its lit side
+            // and without its own glow. An ordinary material is 1 / 1 / 0, and draws exactly as before.
+            c = base * uTint * min(uMatDif * two + uMatAmb * uGAmb + uSelfIllum, vec3(1.0));
+            // Leaf cards with no alpha-test ref of their own keep the flat look they had (their normals face every way).
+            if (uAlphaTest==1) c = base * uTint * min((uGSun + uGBack) * 0.3 * (1.0 - uLightCut) + vec3(0.35) + uGAmb, vec3(1.0));
             if (uBf42 == 1) c = base * uTint * min(2.0 * (uMatDif * uGSun * max(dot(gn, sunL), 0.0) + uGAmb), vec3(1.0));
         }
     }
@@ -1625,7 +1632,8 @@ bool gameLighting = false;                 // the viewport draws ground and obje
 RefractorForge.Render.ObjectLightmapBaker.Physical? lmPhysical = null;   // set while a traced object bake runs
 bool[]? lmJobColour = null;     // per bake job: the traced map carries colour (a mesh the game lights per vertex)
 string lmColourNote = "";       // what the last bake had to do to fit its colour maps into the game
-const long LightmapColourBudgetBytes = 500L * 1048576;   // 24-bit lightmap files a level may carry (see FinishObjectLightmapBake)
+const long LightmapColourBudgetBytes = 750L * 1048576;   // 24-bit lightmap files a level may carry, both games (see FinishObjectLightmapBake).
+                                                          // Raised from 500 at the user's request (2026-11-29). 864 MB crashed the BfVietnam client.
 RefractorForge.Formats.Terrain.LightRig? rlRig = null;                   // the lamps as they were when it started
 bool rlBaking = false;                     // the GROUND stage; the object stage reuses the lightmap bake's state
 System.Threading.Tasks.Task? rlTask = null;
@@ -1637,6 +1645,10 @@ RefractorForge.Render.GroundLightBake.Result? rlGround = null;
 Texture2D? rlLitGround = null;
 RefractorForge.Render.DaylightModel? rlDay = null;
 RefractorForge.Render.DaylightModel.Fitted? rlFit = null;
+string? shotPath = Array.IndexOf(args, "--shot") is int si and >= 0 && si + 1 < args.Length ? args[si + 1] : null; int shotFrames = 0;
+LightingState? lightingAsOpened = null;      // what "Reset lighting" goes back to
+bool lightingOpenLamps = false;             // the Lighting window opens with its Lamps section unfolded (the old Night Lighting entries)
+bool gameColoursByHand = false;            // the Init.con colours were edited by hand since the last traced bake
 bool rlShow = false;                       // the viewport is lit by the Realistic Lighting window's light, not the level's
 long rlShowSig = 0; (Vector3 Amb, Vector3 Dif) rlShowLight;
 (Vector3 Diffuse, Vector3 Ambient)? rlFit42 = null;   // Battlefield 1942: its sun and its ambient sum, as Init.con writes them
@@ -2282,6 +2294,18 @@ window.Render += dt =>
         {
             steadyLogged = true; Console.WriteLine($"Rendering steadily ({renderedFrames} frames).");
             // --traced: switch the traced view on by itself once the editor is up, for testing it without a click.
+            if (args.Contains("--open-lighting")) showRealLight = true;
+            if (args.Contains("--clean-view")) { lockedObjectIds.Clear(); lockedGameplayKeys.Clear(); showLog = false; showVehicles = false; showControlPoints = false; showSpawns = false; gridOn = false; }   // test: no lock tint, log or markers in a shot
+            // test: --look-at x y z [distance] puts the camera that far from a point, looking at it from the south-west.
+            if (Array.IndexOf(args, "--look-at") is int la and >= 0 && la + 3 < args.Length)
+            {
+                var ic = System.Globalization.CultureInfo.InvariantCulture;
+                var tgt = new Vector3(float.Parse(args[la + 1], ic), float.Parse(args[la + 2], ic), float.Parse(args[la + 3], ic));
+                float dist = la + 4 < args.Length && float.TryParse(args[la + 4], System.Globalization.NumberStyles.Float, ic, out var dd) ? dd : 14f;
+                cam.Position = tgt + new Vector3(-0.7071f * dist, dist * 0.35f, -0.7071f * dist);
+                var f = Vector3.Normalize(tgt - cam.Position);
+                cam.Yaw = MathF.Atan2(f.X, f.Z); cam.Pitch = MathF.Asin(f.Y);
+            }       // test: open the Lighting window without a click
             if (args.Contains("--traced")) { Console.WriteLine("--traced: switching the traced view on."); SetTracedView(true); Console.WriteLine($"--traced: traced view {(tracedView ? "ON" : "off")}."); }
         }
     }
@@ -5849,7 +5873,7 @@ void AutoBackup()
 string SaveSignature() => string.Join("|", hist?.UndoDepth ?? 0, pendingLevelFiles.Count, lightingDirty, sunEdited,
                                           cloudsDirty, skyRotEdited, skyFacesDirty, waterLevelEdited, combatAreaDirty, aiNavDirty);
 bool AnyUnsaved() => so is not null && (sessionDirty || SaveSignature() != savedSignature);
-void MarkSaved() { sessionDirty = false; savedSignature = SaveSignature(); }
+void MarkSaved() { sessionDirty = false; savedSignature = SaveSignature(); LightingRemember(); }
 
 // True when leaving is fine: nothing unsaved, or the user already said so. Otherwise the prompt opens and `then` -
 // normally the very call that asked - runs again once they have answered.
@@ -8896,11 +8920,41 @@ int LightmapSizeFor(MeshLibrary.Mesh mesh)
     return LightmapPxFor(MathF.Max(maxX - minX, MathF.Max(maxY - minY, maxZ - minZ)), 0);
 }
 
+// Texels per metre of surface a traced bake aims for: 4 cm. Most retail buildings are already at the 1024 cap and get
+// 7-15; this lifts the small ones that were not.
+const float TracedSurfaceTexelsPerMetre = 25f;
+
+// The smallest power of two at which a metre of the mesh's surface gets the given number of texels through its unwrap.
+int SurfaceLightmapSize(MeshLibrary.Mesh mesh, float texelsPerMetre)
+{
+    var pos = mesh.Positions; var uv = mesh.LightmapUvs;
+    if (uv is not { Length: > 0 } || pos.Length == 0) return 64;
+    double area = 0, uvArea = 0;
+    foreach (var part in mesh.Parts)
+        for (int t = 0; t + 2 < part.Indices.Length; t += 3)
+        {
+            int a = part.Indices[t], b = part.Indices[t + 1], c = part.Indices[t + 2];
+            if (a >= pos.Length || b >= pos.Length || c >= pos.Length || a >= uv.Length || b >= uv.Length || c >= uv.Length) continue;
+            area += Vector3.Cross(pos[b] - pos[a], pos[c] - pos[a]).Length() * 0.5;
+            var e1 = uv[b] - uv[a]; var e2 = uv[c] - uv[a];
+            uvArea += MathF.Abs(e1.X * e2.Y - e1.Y * e2.X) * 0.5;
+        }
+    if (!(area > 0) || !(uvArea > 1e-6)) return 64;
+    double side = Math.Sqrt(area / uvArea) * texelsPerMetre;
+    int p2 = 64;
+    while (p2 < side && p2 < lmBakeMaxSize) p2 <<= 1;
+    return Math.Min(p2, lmBakeMaxSize);
+}
+
 // A lightmap-ready copy's mesh was unwrapped HERE, packed with 4-texel gutters at a particular size: never bake it
 // smaller than that. DICE's unwraps are not on that grid, and are not in the copies list either.
 int LightmapSizeForJob(string meshName, MeshLibrary.Mesh mesh, HashSet<string> lmReadyCopies)
 {
     int size = LightmapSizeFor(mesh);
+    // A traced bake at Good or High: also big enough that a metre of the SURFACE gets TracedSurfaceTexelsPerMetre
+    // texels through its unwrap, up to the engine's 1024. Sized by the longest side alone, a small building whose
+    // unwrap uses 40 % of its square got 13 texels a metre (Frogtown's shed); the classic bakes are left as they are.
+    if (lmPhysical is not null && lmQuality >= 1) size = Math.Max(size, SurfaceLightmapSize(mesh, TracedSurfaceTexelsPerMetre));
     string leaf = meshName.Replace('\\', '/');
     leaf = leaf[(leaf.LastIndexOf('/') + 1)..];
     if (lmReadyCopies.Contains(leaf)
@@ -10101,6 +10155,9 @@ void OnRender(double dt)
     RenderMeshPreview();   // draw the model-viewer mesh into its FBO before ImGui samples it (restores the viewport)
     Stage("imgui.Render");
     imgui.Render();   // editor panels, drawn over the 3D viewport
+    // --shot <file.png>: write the finished frame (viewport and panels) to a file a few seconds after the editor is
+    // up, for checking a window's layout without a person at the screen. A screen capture of a GPU window is black.
+    if (shotPath is not null && steadyLogged && ++shotFrames == 240) SaveFramePng(shotPath);
 }
 
 // ===========================================================================
@@ -11290,8 +11347,7 @@ void WindowMenu()
     ImGui.MenuItem(Loc.TL("Model Viewer"), null, ref meshViewerOpen);
     ImGui.MenuItem(Loc.TL("AI Pathmap Preview"), null, ref pathmapPreviewOpen);
     ImGui.MenuItem(Loc.TL("Import Sound"), null, ref showSoundImport);
-    ImGui.MenuItem(Loc.TL("Night Lighting"), null, ref showNightWindow);
-    ImGui.MenuItem(Loc.TL("Realistic Lighting"), null, ref showRealLight);
+    ImGui.MenuItem(Loc.TL("Lighting"), null, ref showRealLight);
     ImGui.Separator();
     ImGui.MenuItem(Loc.TL("User Guide / Controls"), null, ref showHelp);
     ImGui.EndMenu();
@@ -12157,7 +12213,11 @@ void BakeRealisticLighting()
 
     rlGround = null; rlLitGround = null;
     var hmRef = heightmap; var cfgRef = cfg; int stride = built.TerrainStride;
-    int size = Math.Clamp(atlasCpu?.Width ?? 2048, 1024, 4096);
+    // The sun's shadow on the ground, traced at the ground picture's own resolution - the 8192 atlas of a 2 km level
+    // is 25 cm a texel, and the game's shadow bits are the same. It was capped at 4096 (50 cm), so the ground carried
+    // half the sharpness it can show. Measured on Hell Comes to Frogtown: 16 s at 4096, 57 s at 8192. Draft keeps
+    // the faster size.
+    int size = Math.Clamp(atlasCpu?.Width ?? 2048, 1024, lmQuality == 0 ? 4096 : 8192);
     var target = ground is null ? null : new Texture2D(ground.Width, ground.Height, new byte[ground.Rgba.Length]);
     var budget = lmQuality == 0 ? new RefractorForge.Render.LightTracer.Budget(4, 24, 1) : new RefractorForge.Render.LightTracer.Budget(8, 48, 2);
     var scene = built.Scene; var floor = gameIsBf1942 ? Vector3.Zero : fit.Colours.LmAmbient;   // BF1942 has no floor under its lightmaps
@@ -12222,6 +12282,7 @@ void RealLightProgress()
         gameLighting = lightRig.Daylight?.Baked == true;
         if (gameLighting) showObjectLightmaps = true;   // the game's picture includes the lightmaps: load and show them
         rlSummary = ""; rlPrevScene = null; rlPrevSceneSig = "";
+        LightingRemember();
     }
     if (!rlBaking) return;
     if (rlTask is { IsCompleted: true })
@@ -12329,6 +12390,7 @@ void FinishRealisticBake(int baked, int unwrapless)
         env.ShadowAlpha = fit.ShadowAlpha; env.HasShadowColor = true; env.WriteShadowColor = true;
     }
     lightingDirty = true;                          // Init.con is patched on the next save
+    gameColoursByHand = false;
     BroadcastLight();
     gameLighting = true; lightPreview = true; rlShow = false;
     RlSettings().Baked = true;
@@ -12362,6 +12424,7 @@ void FinishRealisticBake42(int baked, int unwrapless)
     float la = RefractorForge.Render.EngineLight.Luma(lightAmb), lg = RefractorForge.Render.EngineLight.Luma(lightGlobalAmb);
     float share = la + lg > 1e-4f ? la / (la + lg) : 0.5f;
     lightDiffuse = dif; lightAmb = amb * share; lightGlobalAmb = amb * (1f - share);
+    gameColoursByHand = false;
     lightingDirty = true;                          // Init.con is patched on the next save
     BroadcastLight();
     gameLighting = true; lightPreview = true;
@@ -12506,6 +12569,34 @@ void SetTracedView(bool on)
     }
     traceAutoDiv = TraceAutoStart(); traceAutoSettle = 30; traceAutoSlow = 0; traceParamSig = 0;
     tracedView = true;
+}
+
+// The window's framebuffer as a PNG (rows flipped: OpenGL's run bottom to top).
+unsafe void SaveFramePng(string path)
+{
+    try
+    {
+        var fb = window.FramebufferSize;
+        int w = fb.X, h = fb.Y;
+        var px = new byte[w * h * 4];
+        gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
+        gl.PixelStore(PixelStoreParameter.PackAlignment, 4);
+        fixed (byte* dst = px) gl.ReadPixels(0, 0, (uint)w, (uint)h, Silk.NET.OpenGL.PixelFormat.Rgba, PixelType.UnsignedByte, dst);
+        using var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var data = bmp.LockBits(new System.Drawing.Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var raw = new byte[data.Stride * h];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int s = ((h - 1 - y) * w + x) * 4, d = y * data.Stride + x * 4;
+                raw[d] = px[s + 2]; raw[d + 1] = px[s + 1]; raw[d + 2] = px[s]; raw[d + 3] = 255;
+            }
+        System.Runtime.InteropServices.Marshal.Copy(raw, 0, data.Scan0, raw.Length);
+        bmp.UnlockBits(data);
+        bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        Console.WriteLine("--shot: wrote " + path);
+    }
+    catch (Exception ex) { Console.WriteLine("--shot failed: " + ex.Message); }
 }
 
 // Where Auto starts: the first divisor at which no more than about 2.5 million pixels are traced, so a 4K window
@@ -12681,10 +12772,15 @@ void RlPreset(float sr, float sg, float sb, float zr, float zg, float zb, float 
 
 void RealLightWindow()
 {
+    // ONE window for all of it. The light was described in three places - a Realistic Lighting window, a Night
+    // Lighting window and the right panel's four colours - two of which edited the same Init.con values and the
+    // third of which overwrote them on a bake without saying so. Everything is here now, top to bottom in the
+    // order it is used: the light, the lamps, fog, a look at it, the bakes, and the game's own colours last.
+    if (showNightWindow) { showNightWindow = false; showRealLight = true; lightingOpenLamps = true; }
     if (!showRealLight) { rlShow = false; return; }
-    ImGui.SetNextWindowSize(new Vector2(580f * uiScale, 800f * uiScale), ImGuiCond.FirstUseEver);
-    ImGui.SetNextWindowSizeConstraints(new Vector2(440f * uiScale, 360f * uiScale), new Vector2(float.MaxValue, float.MaxValue));
-    if (!ImGui.Begin(Loc.TL("Realistic Lighting") + "###reallight", ref showRealLight)) { ImGui.End(); return; }
+    ImGui.SetNextWindowSize(new Vector2(600f * uiScale, 860f * uiScale), ImGuiCond.FirstUseEver);
+    ImGui.SetNextWindowSizeConstraints(new Vector2(460f * uiScale, 360f * uiScale), new Vector2(float.MaxValue, float.MaxValue));
+    if (!ImGui.Begin(Loc.TL("Lighting") + "###reallight", ref showRealLight)) { ImGui.End(); return; }
     ImGui.PushTextWrapPos(0f);
     var st = RlSettings();
     bool busy = rlBaking || lmBaking || sbBaking;
@@ -12692,162 +12788,260 @@ void RealLightWindow()
     if (gameIsBf1942)
         Theme.Muted(Loc.T("This level is Battlefield 1942. Its lightmaps hold the whole traced light, in colour: an object with a lightmap is drawn as its texture x 2 x the lightmap. Objects with no lightmap unwrap, soldiers and vehicles are lit by the level's sun and ambient colours, which the bake also sets."));
 
-    // ---- 1. the light ------------------------------------------------------------------------------------------
-    Theme.Section(Loc.T("1. THE LIGHT"));
-    Theme.Muted(Loc.T("Describe the light as it is - a sun and a sky. The bake traces it, writes it into the ground and the lightmaps, and works out the level's own light colours from it."));
-    if (ImGui.SmallButton(Loc.TL("Clear day##rl"))) RlPreset(1f, 0.95f, 0.86f, 0.34f, 0.52f, 0.92f, 0.76f, 0.84f, 0.96f, 0.20f, 1.05f);
-    ImGui.SameLine();
-    if (ImGui.SmallButton(Loc.TL("Hazy day##rl"))) RlPreset(1f, 0.96f, 0.90f, 0.55f, 0.66f, 0.85f, 0.85f, 0.88f, 0.92f, 0.45f, 1.0f);
-    ImGui.SameLine();
-    if (ImGui.SmallButton(Loc.TL("Overcast##rl"))) RlPreset(1f, 1f, 1f, 0.72f, 0.75f, 0.80f, 0.80f, 0.82f, 0.85f, 1.3f, 0.9f);
-    ImGui.SameLine();
-    if (ImGui.SmallButton(Loc.TL("Golden hour##rl"))) RlPreset(1f, 0.72f, 0.42f, 0.38f, 0.48f, 0.80f, 0.95f, 0.75f, 0.60f, 0.35f, 1.0f);
-    ImGui.SameLine();
-    if (ImGui.SmallButton(Loc.TL("Moonlit night##rl"))) RlPreset(0.72f, 0.84f, 1f, 0.30f, 0.42f, 0.75f, 0.40f, 0.50f, 0.78f, 0.5f, 0.30f);
-    Theme.Tip(Loc.T("Starting points. They set the colours, the sky's strength and the brightness - not where the sun is."));
-    ImGui.Checkbox(Loc.TL("Show this light in the viewport"), ref rlShow);
-    if (rlShow) { lightPreview = true; gameLighting = false; }
-    Theme.Tip(Loc.T("Lights the viewport with the sun and sky set here instead of the level's own colours, so a preset or a slider\nshows at once. It turns on by itself when you change the light. It is a quick stand-in - one sun and the sky's\nfill, no bounce - and it hides the baked lightmaps while it is on; the preview picture below is the real thing."));
 
+    // ---- the light ---------------------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("The light") + "###lgt_light", ImGuiTreeNodeFlags.DefaultOpen))
     {
-        var es = EffectiveSun();
-        float az = sunOverride ? sunAzimuthDeg : MathF.Atan2(es.X, es.Z) * 180f / MathF.PI;
-        float el = sunOverride ? sunElevationDeg : MathF.Asin(Math.Clamp(es.Y, -1f, 1f)) * 180f / MathF.PI;
-        bool moved = false;
-        if (SldF(Loc.TL("Sun bearing"), ref az, -180f, 180f, "%.0f deg")) moved = true;
-        if (SldF(Loc.TL("Sun height"), ref el, 2f, 89f, "%.0f deg")) moved = true;
-        Theme.Tip(Loc.T("Where the sun (or the moon) stands. Low is long shadows and warm walls; high is short shadows and bright ground.\nOn a level lit by lamps, 35-45 degrees lets walls and ground both carry lamp light.\nMoving it is an edit to the level: save writes it to SkyAndSun.con."));
-        if (moved) { sunOverride = true; sunAzimuthDeg = az; sunElevationDeg = el; shadowMapDirty = true; MarkSunEdited(); BroadcastLight(); RlShowInViewport(); }
-    }
-
-    var sunC = new Vector3(st.SunR, st.SunG, st.SunB);
-    if (Col3(Loc.TL("Sun colour"), ref sunC)) { st.SunR = sunC.X; st.SunG = sunC.Y; st.SunB = sunC.Z; RlShowInViewport(); }
-    var zen = new Vector3(st.ZenithR, st.ZenithG, st.ZenithB);
-    if (Col3(Loc.TL("Sky colour, overhead"), ref zen)) { st.ZenithR = zen.X; st.ZenithG = zen.Y; st.ZenithB = zen.Z; RlShowInViewport(); }
-    var hor = new Vector3(st.HorizonR, st.HorizonG, st.HorizonB);
-    if (Col3(Loc.TL("Sky colour, horizon"), ref hor)) { st.HorizonR = hor.X; st.HorizonG = hor.Y; st.HorizonB = hor.Z; RlShowInViewport(); }
-    Theme.Tip(Loc.T("The sky's colour is the colour of shade: everything the sun does not reach is lit by it."));
-
-    float sky = st.SkyStrength;
-    if (SldF(Loc.TL("Sky strength"), ref sky, 0.05f, 2f, "%.2f")) { st.SkyStrength = sky; RlShowInViewport(); }
-    Theme.Tip(Loc.T("How much light the open sky gives, against the sun. About 0.2 is a clear day with dark, crisp shadows;\n0.45 is haze; above 1 is overcast, where shadows almost vanish."));
-    float bright = st.Brightness;
-    if (SldF(Loc.TL("Brightness"), ref bright, 0.1f, 1.3f, "%.2f")) { st.Brightness = bright; RlShowInViewport(); }
-    Theme.Tip(Loc.T("How bright a surface facing the sun is drawn: 1 is its texture at full brightness.\nAbout 1.05 by day. A night level wants 0.25-0.35, so the moon is dim and the lamps are what you see."));
-    float bounce = st.Bounce;
-    if (SldF(Loc.TL("Bounced light"), ref bounce, 0f, 1.5f, "%.2f")) st.Bounce = bounce;
-    Theme.Tip(Loc.T("Light that has bounced off the ground and the walls - what lifts the underside of an awning\nand the shaded foot of a wall. 1 is what the textures' own colours give."));
-    float interior = st.Interior;
-    if (SldF(Loc.TL("Interior brightness"), ref interior, 0.05f, 1f, "%.2f")) st.Interior = interior;
-    Theme.Tip(Loc.T("The engine draws every ceiling at one fixed level and can draw nothing darker than it.\nLower gives deeper interiors and darker ceilings; higher the reverse."));
-
-    int lampCount = lightRig.Lights.Count(l => l.Enabled && l.Intensity > 0f);
-    if (lampCount > 0)
-    {
-        float head = st.LampHeadroom;
-        if (SldF(Loc.TL("Lamp headroom"), ref head, 0f, 1f, "%.2f")) st.LampHeadroom = head;
-        Theme.Tip(Loc.T("Only matters when the light is dim (night). A lightmap can only take the level's own light away,\nso for a lamp to show on a wall that light has to be kept bright and the moon written low in the map.\nHigher lets lamps light buildings fully - and makes soldiers and vehicles that bright too,\nbecause nothing takes the light away from them."));
-        Theme.Muted(string.Format(Loc.T("{0} lamp(s) on this level are traced with the sun and the sky: their pools, their shadows and their bounce."), lampCount));
-    }
-
-    // ---- 2. preview --------------------------------------------------------------------------------------------
-    ImGui.Spacing();
-    Theme.Section(Loc.T("2. PREVIEW"));
-    Theme.Muted(Loc.T("A ray-traced picture of what the camera sees now, with this light. Nothing is baked or changed: it is here to tune the light by looking."));
-    if (ImGui.Button(Loc.TL("Render preview"))) RlStartPreview();
-    int stage = System.Threading.Volatile.Read(ref rlPrevStage);
-    bool rendering = rlPrevTask is { IsCompleted: false };
-    if (rendering) { ImGui.SameLine(); if (ImGui.Button(Loc.TL("Stop##rlprev"))) RlCancelPreview(); }
-    if (rlPrevPx is not null)
-    {
-        // While it renders the picture fills in row by row, so it is uploaded again every few frames.
-        if (rendering ? (int)(appClock * 4) != rlPrevShown : stage != rlPrevShown)
+        Theme.Muted(Loc.T("Describe the light as it is - a sun and a sky. The bake traces it, writes it into the ground and the lightmaps, and works out the level's own light colours from it."));
+        // Every preset in one row, wrapped to the window. The first five describe the light for a traced bake; the
+        // night looks and Noon are the older ones, which ALSO set the game's colours, fog and view distance - they
+        // now fill in the description above them too, so the sliders, the viewport and a traced bake all follow.
         {
-            RlUploadPreview();
-            rlPrevShown = rendering ? (int)(appClock * 4) : stage;
+            float rowRight = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
+            bool firstPreset = true;
+            bool PresetButton(string label)
+            {
+                int cut = label.IndexOf("##", StringComparison.Ordinal);
+                float bw = ImGui.CalcTextSize(cut >= 0 ? label[..cut] : label).X + ImGui.GetStyle().FramePadding.X * 2f;
+                if (!firstPreset && ImGui.GetItemRectMax().X + ImGui.GetStyle().ItemSpacing.X + bw <= rowRight) ImGui.SameLine();
+                firstPreset = false;
+                return ImGui.SmallButton(label);
+            }
+            if (PresetButton(Loc.TL("Clear day##rl"))) RlPreset(1f, 0.95f, 0.86f, 0.34f, 0.52f, 0.92f, 0.76f, 0.84f, 0.96f, 0.20f, 1.05f);
+            if (PresetButton(Loc.TL("Hazy day##rl"))) RlPreset(1f, 0.96f, 0.90f, 0.55f, 0.66f, 0.85f, 0.85f, 0.88f, 0.92f, 0.45f, 1.0f);
+            if (PresetButton(Loc.TL("Overcast##rl"))) RlPreset(1f, 1f, 1f, 0.72f, 0.75f, 0.80f, 0.80f, 0.82f, 0.85f, 1.3f, 0.9f);
+            if (PresetButton(Loc.TL("Golden hour##rl"))) RlPreset(1f, 0.72f, 0.42f, 0.38f, 0.48f, 0.80f, 0.95f, 0.75f, 0.60f, 0.35f, 1.0f);
+            if (PresetButton(Loc.TL("Moonlit night##rl"))) RlPreset(0.72f, 0.84f, 1f, 0.30f, 0.42f, 0.75f, 0.40f, 0.50f, 0.78f, 0.5f, 0.30f);
+            foreach (var tod in RefractorForge.Formats.Terrain.TimeOfDayPreset.Nights)
+                if (PresetButton(tod.Name + "##night")) { ApplyTimeOfDay(tod); RlFromTimeOfDay(tod); }
+            if (PresetButton(Loc.TL("Noon##night")))
+            {
+                ApplyTimeOfDay(RefractorForge.Formats.Terrain.TimeOfDayPreset.Noon);
+                RlFromTimeOfDay(RefractorForge.Formats.Terrain.TimeOfDayPreset.Noon);
+            }
         }
-        if (rlPrevTex != 0)
+        Theme.Tip(Loc.T("Starting points. Clear day to Moonlit night describe the light for a traced bake and change nothing in the\nlevel until you bake. The night looks and Noon also set the game's own colours, fog and view distance at once\n(Night (BF1942) is Dystopia City's, Night - blue is Bespin Night's, Night (BFV) is DC_Basrah_Nights)."));
+        ImGui.BeginDisabled(lightingAsOpened is null);
+        if (ImGui.Button(Loc.TL("Reset lighting"))) LightingRestore();
+        ImGui.EndDisabled();
+        Theme.Tip(Loc.T("Puts every lighting setting back the way it was when the level was opened or last saved: the light described\nhere, where the sun stands, the game's colours, fog and view distance. Lamps and anything already baked are not touched."));
+        ImGui.Checkbox(Loc.TL("Show this light in the viewport"), ref rlShow);
+        if (rlShow) { lightPreview = true; gameLighting = false; }
+        Theme.Tip(Loc.T("Lights the viewport with the sun and sky set here instead of the level's own colours, so a preset or a slider\nshows at once. It turns on by itself when you change the light. It is a quick stand-in - one sun and the sky's\nfill, no bounce - and it hides the baked lightmaps while it is on; the preview picture below is the real thing."));
+
         {
-            float availW = MathF.Max(ImGui.GetContentRegionAvail().X, 120f);
-            ImGui.Image((IntPtr)rlPrevTex, new Vector2(availW, availW * rlPrevH / Math.Max(rlPrevW, 1)));
+            var es = EffectiveSun();
+            float az = sunOverride ? sunAzimuthDeg : MathF.Atan2(es.X, es.Z) * 180f / MathF.PI;
+            float el = sunOverride ? sunElevationDeg : MathF.Asin(Math.Clamp(es.Y, -1f, 1f)) * 180f / MathF.PI;
+            bool moved = false;
+            if (SldF(Loc.TL("Sun bearing"), ref az, -180f, 180f, "%.0f deg")) moved = true;
+            if (SldF(Loc.TL("Sun height"), ref el, 2f, 89f, "%.0f deg")) moved = true;
+            Theme.Tip(Loc.T("Where the sun (or the moon) stands. Low is long shadows and warm walls; high is short shadows and bright ground.\nOn a level lit by lamps, 35-45 degrees lets walls and ground both carry lamp light.\nMoving it is an edit to the level: save writes it to SkyAndSun.con."));
+            if (moved) { sunOverride = true; sunAzimuthDeg = az; sunElevationDeg = el; shadowMapDirty = true; MarkSunEdited(); BroadcastLight(); RlShowInViewport(); }
         }
-        Theme.Muted(rendering ? Loc.T("Rendering...")
-                              : stage >= 2 ? string.Format(Loc.T("Rendered in {0:0.0} s."), rlPrevSeconds) : Loc.T("Stopped."));
-    }
-    Theme.Muted(Loc.T("This is the light the bake aims for. The game has no ray tracer: after a bake the main viewport shows what the game will actually draw, and where the engine cannot follow, the two differ."));
-    TraceControls();
 
-    // ---- 3. bake -----------------------------------------------------------------------------------------------
-    ImGui.Spacing();
-    Theme.Section(Loc.T("3. BAKE"));
+        var sunC = new Vector3(st.SunR, st.SunG, st.SunB);
+        if (Col3(Loc.TL("Sun colour"), ref sunC)) { st.SunR = sunC.X; st.SunG = sunC.Y; st.SunB = sunC.Z; RlShowInViewport(); }
+        var zen = new Vector3(st.ZenithR, st.ZenithG, st.ZenithB);
+        if (Col3(Loc.TL("Sky colour, overhead"), ref zen)) { st.ZenithR = zen.X; st.ZenithG = zen.Y; st.ZenithB = zen.Z; RlShowInViewport(); }
+        var hor = new Vector3(st.HorizonR, st.HorizonG, st.HorizonB);
+        if (Col3(Loc.TL("Sky colour, horizon"), ref hor)) { st.HorizonR = hor.X; st.HorizonG = hor.Y; st.HorizonB = hor.Z; RlShowInViewport(); }
+        Theme.Tip(Loc.T("The sky's colour is the colour of shade: everything the sun does not reach is lit by it."));
+
+        float sky = st.SkyStrength;
+        if (SldF(Loc.TL("Sky strength"), ref sky, 0.05f, 2f, "%.2f")) { st.SkyStrength = sky; RlShowInViewport(); }
+        Theme.Tip(Loc.T("How much light the open sky gives, against the sun. About 0.2 is a clear day with dark, crisp shadows;\n0.45 is haze; above 1 is overcast, where shadows almost vanish."));
+        float bright = st.Brightness;
+        if (SldF(Loc.TL("Brightness"), ref bright, 0.1f, 1.3f, "%.2f")) { st.Brightness = bright; RlShowInViewport(); }
+        Theme.Tip(Loc.T("How bright a surface facing the sun is drawn: 1 is its texture at full brightness.\nAbout 1.05 by day. A night level wants 0.25-0.35, so the moon is dim and the lamps are what you see."));
+        float bounce = st.Bounce;
+        if (SldF(Loc.TL("Bounced light"), ref bounce, 0f, 1.5f, "%.2f")) st.Bounce = bounce;
+        Theme.Tip(Loc.T("Light that has bounced off the ground and the walls - what lifts the underside of an awning\nand the shaded foot of a wall. 1 is what the textures' own colours give."));
+        float interior = st.Interior;
+        if (SldF(Loc.TL("Interior brightness"), ref interior, 0.05f, 1f, "%.2f")) st.Interior = interior;
+        Theme.Tip(Loc.T("The engine draws every ceiling at one fixed level and can draw nothing darker than it.\nLower gives deeper interiors and darker ceilings; higher the reverse."));
+
+        int lampCount = lightRig.Lights.Count(l => l.Enabled && l.Intensity > 0f);
+        if (lampCount > 0)
+        {
+            float head = st.LampHeadroom;
+            if (SldF(Loc.TL("Lamp headroom"), ref head, 0f, 1f, "%.2f")) st.LampHeadroom = head;
+            Theme.Tip(Loc.T("Only matters when the light is dim (night). A lightmap can only take the level's own light away,\nso for a lamp to show on a wall that light has to be kept bright and the moon written low in the map.\nHigher lets lamps light buildings fully - and makes soldiers and vehicles that bright too,\nbecause nothing takes the light away from them."));
+            Theme.Muted(string.Format(Loc.T("{0} lamp(s) on this level are traced with the sun and the sky: their pools, their shadows and their bounce."), lampCount));
+        }
+    }
+
+    // ---- the lamps ---------------------------------------------------------------------------------------------
+    if (lightingOpenLamps) { ImGui.SetNextItemOpen(true); lightingOpenLamps = false; }
+    if (ImGui.CollapsingHeader(string.Format(Loc.T("Lamps ({0})"), lightRig.Lights.Count) + "###lgt_lamps"))
+        LightingLampsSection();
+
+    // ---- fog ---------------------------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("Fog and view distance") + "###lgt_fog"))
+        LightingFogSection();
+
+    // ---- a look at it ------------------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("Preview") + "###lgt_prev"))
     {
-        int q = Math.Min(lmQuality, 2);
-        string[] names = { Loc.T("Draft - fast, coarse"), Loc.T("Good"), Loc.T("High - final") };
-        if (Cbo(Loc.TL("Quality"), ref q, names, names.Length)) { lmQuality = q; ApplyLightmapQuality(); }
-        Theme.Tip(Loc.T("Lightmap size and rays per texel. Draft is for checking the light on the whole map quickly;\nHigh is the final bake and takes far longer."));
+        Theme.Muted(Loc.T("A ray-traced picture of what the camera sees now, with this light. Nothing is baked or changed: it is here to tune the light by looking."));
+        if (ImGui.Button(Loc.TL("Render preview"))) RlStartPreview();
+        int stage = System.Threading.Volatile.Read(ref rlPrevStage);
+        bool rendering = rlPrevTask is { IsCompleted: false };
+        if (rendering) { ImGui.SameLine(); if (ImGui.Button(Loc.TL("Stop##rlprev"))) RlCancelPreview(); }
+        if (rlPrevPx is not null)
+        {
+            // While it renders the picture fills in row by row, so it is uploaded again every few frames.
+            if (rendering ? (int)(appClock * 4) != rlPrevShown : stage != rlPrevShown)
+            {
+                RlUploadPreview();
+                rlPrevShown = rendering ? (int)(appClock * 4) : stage;
+            }
+            if (rlPrevTex != 0)
+            {
+                float availW = MathF.Max(ImGui.GetContentRegionAvail().X, 120f);
+                ImGui.Image((IntPtr)rlPrevTex, new Vector2(availW, availW * rlPrevH / Math.Max(rlPrevW, 1)));
+            }
+            Theme.Muted(rendering ? Loc.T("Rendering...")
+                                  : stage >= 2 ? string.Format(Loc.T("Rendered in {0:0.0} s."), rlPrevSeconds) : Loc.T("Stopped."));
+        }
+        Theme.Muted(Loc.T("This is the light the bake aims for. The game has no ray tracer: after a bake the main viewport shows what the game will actually draw, and where the engine cannot follow, the two differ."));
+        TraceControls();
     }
-    ImGui.BeginDisabled(busy);
-    if (ImGui.Button(Loc.TL("Bake realistic lighting"), new Vector2(260f * uiScale, 0f))) BakeRealisticLighting();
-    ImGui.EndDisabled();
-    Theme.Tip(Loc.T("Traces the light and writes all of it: the ground tiles in colour, every object's lightmap,\nthe shadow bits, and the level's four light colours in Init.con.\nIt replaces what earlier lighting bakes put in the ground. Save writes it to the level."));
-    if (busy) Theme.Muted(Loc.T("A bake is running."));
 
-    if (ImGui.Checkbox(Loc.TL("Viewport shows the game's lighting"), ref gameLighting) && gameLighting) rlShow = false;
-    Theme.Tip(gameIsBf1942
-        ? Loc.T("Draw the level with the game's own formula: a lightmapped object as its texture x 2 x the lightmap,\neverything else by the level's sun and its two ambients, the ground exactly as baked.\nOff is the editor's always-readable light.")
-        : Loc.T("Draw the level with the game's own formula: its sun, its second light from the opposite side,\nits ambient, the lightmaps and the ground exactly as baked. Off is the editor's always-readable light."));
-    if (rlSummary.Length > 0) { ImGui.Spacing(); Theme.Muted(rlSummary); }
+    // ---- the traced bake ---------------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("Bake - traced (realistic)") + "###lgt_bake", ImGuiTreeNodeFlags.DefaultOpen))
+    {
+        {
+            int q = Math.Min(lmQuality, 2);
+            string[] names = { Loc.T("Draft - fast, coarse"), Loc.T("Good"), Loc.T("High - final") };
+            if (Cbo(Loc.TL("Quality"), ref q, names, names.Length)) { lmQuality = q; ApplyLightmapQuality(); }
+            Theme.Tip(Loc.T("Lightmap size and rays per texel. Draft is for checking the light on the whole map quickly;\nHigh is the final bake and takes far longer."));
+        }
+        ImGui.BeginDisabled(busy);
+        if (ImGui.Button(Loc.TL("Bake realistic lighting"), new Vector2(260f * uiScale, 0f))) BakeRealisticLighting();
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.TL("Object lightmaps only##rl")))
+        {
+            // The object lightmaps alone, by this light; the ground keeps whatever it has.
+            bool was = lmUseRealistic;
+            lmUseRealistic = true; lmSelectedOnly = false;
+            BakeObjectLightmaps();
+            lmUseRealistic = was;
+        }
+        ImGui.EndDisabled();
+        Theme.Tip(Loc.T("Traces the light and writes all of it: the ground tiles in colour, every object's lightmap,\nthe shadow bits, and the level's four light colours in Init.con.\nIt replaces what earlier lighting bakes put in the ground. Save writes it to the level."));
+        if (busy) Theme.Muted(Loc.T("A bake is running."));
+
+        if (ImGui.Checkbox(Loc.TL("Viewport shows the game's lighting"), ref gameLighting) && gameLighting) rlShow = false;
+        Theme.Tip(gameIsBf1942
+            ? Loc.T("Draw the level with the game's own formula: a lightmapped object as its texture x 2 x the lightmap,\neverything else by the level's sun and its two ambients, the ground exactly as baked.\nOff is the editor's always-readable light.")
+            : Loc.T("Draw the level with the game's own formula: its sun, its second light from the opposite side,\nits ambient, the lightmaps and the ground exactly as baked. Off is the editor's always-readable light."));
+        if (rlSummary.Length > 0) { ImGui.Spacing(); Theme.Muted(rlSummary); }
+    }
+
+    // ---- the classic bakes -------------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("Bake - classic (not traced)") + "###lgt_classic"))
+    {
+        Theme.Muted(Loc.T("The older bakes: sun visibility in the object lightmaps, the sun's shadow in the ground, and lamp pools. They use the game colours below as they are."));
+        LightingClassicBakeSection();
+        if (ImGui.TreeNode(Loc.TL("Lamp bake (classic)") + "###lgt_nightbake"))
+        {
+            LightingNightBakeSection();
+            ImGui.TreePop();
+        }
+    }
+
+    // ---- the game's own colours --------------------------------------------------------------------------------
+    if (ImGui.CollapsingHeader(Loc.TL("Game colours (advanced)") + "###lgt_cols"))
+        LightingGameColoursSection();
 
     ImGui.PopTextWrapPos();
     ImGui.End();
 }
 
-void NightLightingWindow()
+// The colours the GAME reads from Init.con. A traced bake works these out; they can still be set by hand.
+void LightingGameColoursSection()
 {
-    if (!showNightWindow) return;
-    ImGui.SetNextWindowSize(new Vector2(560f * uiScale, 760f * uiScale), ImGuiCond.FirstUseEver);
-    ImGui.SetNextWindowSizeConstraints(new Vector2(420f * uiScale, 360f * uiScale), new Vector2(float.MaxValue, float.MaxValue));
-    if (!ImGui.Begin(Loc.TL("Night Lighting") + "###nightwin", ref showNightWindow)) { ImGui.End(); return; }
-    ImGui.PushTextWrapPos(0f);
-
-    // ---- 1. the night ------------------------------------------------------------------------------------------
-    Theme.Section(Loc.T("1. THE NIGHT"));
-    Theme.Muted(Loc.T("The level's own light, written to Init.con on save. A lamp only reads as a lamp against a dark scene."));
-    foreach (var tod in RefractorForge.Formats.Terrain.TimeOfDayPreset.Nights)
+    Theme.Muted(Loc.T("What the game reads from the level's Init.con. A traced bake sets them from the light above; the classic bakes and anything without a lightmap use them as they are."));
+    if (Col3(Loc.TL("Global ambient"), ref lightGlobalAmb)) { lightingDirty = true; gameColoursByHand = true; BroadcastLight(); }
+    Theme.Tip(Loc.T("renderer.globalAmbientColor - scene-wide fill added to everything."));
+    if (Col3(Loc.TL("Ambient"), ref lightAmb)) { lightingDirty = true; gameColoursByHand = true; BroadcastLight(); }
+    Theme.Tip(Loc.T("renderer.ambientColor - the sun light's own ambient term."));
+    if (Col3(Loc.TL("Sun diffuse"), ref lightDiffuse)) { lightingDirty = true; gameColoursByHand = true; BroadcastLight(); }
+    Theme.Tip(Loc.T("renderer.diffuseColor - the key light colour. This is what\nmakes a level read warm or cold."));
+    if (Col3(Loc.TL("Specular"), ref lightSpecular)) { lightingDirty = true; gameColoursByHand = true; BroadcastLight(); }
+    Theme.Tip(Loc.T("renderer.specularColor - highlight colour on shiny surfaces.\nWritten to Init.con; not previewed in the editor."));
+    if (ImGui.Button(Loc.TL("Reset lighting to level")) && env is not null)
     {
-        if (ImGui.SmallButton(tod.Name + "##night")) ApplyTimeOfDay(tod);
-        ImGui.SameLine();
+        lightGlobalAmb = new Vector3(env.GlobalAmbientColor.X, env.GlobalAmbientColor.Y, env.GlobalAmbientColor.Z);
+        lightAmb = new Vector3(env.AmbientColor.X, env.AmbientColor.Y, env.AmbientColor.Z);
+        lightDiffuse = new Vector3(env.DiffuseColor.X, env.DiffuseColor.Y, env.DiffuseColor.Z);
+        lightSpecular = new Vector3(env.SpecularColor.X, env.SpecularColor.Y, env.SpecularColor.Z);
+        lightingDirty = false;
+        BroadcastLight();   // a reset is an edit as far as everyone else is concerned
     }
-    if (ImGui.SmallButton(Loc.TL("Noon##night"))) ApplyTimeOfDay(RefractorForge.Formats.Terrain.TimeOfDayPreset.Noon);
-    Theme.Tip(Loc.T("Night (BF1942) is Dystopia City's TDM night; Night - blue is Bespin Night's deep-blue look; Night (BFV)\nis DC_Basrah_Nights. All keep the moon HIGH: both games show a lamp's lightmap only on faces the sun\ndirection reaches, so a low moon would leave every floor dark however bright the lamp."));
-    ImGui.SetNextItemWidth(180f * uiScale);
-    var amb = lightAmb; if (Col3(Loc.TL("Ambient"), ref amb)) { lightAmb = amb; lightingDirty = true; BroadcastLight(); }
-    ImGui.SetNextItemWidth(180f * uiScale);
-    var gam = lightGlobalAmb; if (Col3(Loc.TL("Global ambient"), ref gam)) { lightGlobalAmb = gam; lightingDirty = true; BroadcastLight(); }
-    Theme.Tip(Loc.T("BfVietnam ignores globalAmbientColor (an unknown function there); BF1942 adds it to the ambient."));
-    ImGui.SetNextItemWidth(180f * uiScale);
-    var dif = lightDiffuse; if (Col3(Loc.TL("Moon / sun colour"), ref dif)) { lightDiffuse = dif; lightingDirty = true; BroadcastLight(); }
-    ImGui.SetNextItemWidth(180f * uiScale);
-    float el = sunElevationDeg;
-    if (SldF(Loc.TL("Moon height (deg)"), ref el, 5f, 89f, "%.0f")) { sunOverride = true; sunElevationDeg = el; shadowMapDirty = true; BroadcastLight(); }
-    ImGui.SetNextItemWidth(180f * uiScale);
-    // These write straight into the level, so each one also marks Init.con for the next save - the fog lines were
-    // being set on the level without that, and a fog edited here alone never reached the file.
-    var fc = fogColor; if (Col3(Loc.TL("Fog colour"), ref fc)) { fogColor = fc; fogEnabled = true; if (env is not null) { env.FogColor = new Vec3(fc.X, fc.Y, fc.Z); env.WriteFog = true; lightingDirty = true; } BroadcastLight(); }
-    ImGui.SetNextItemWidth(180f * uiScale);
-    float fs = fogStart, fe = fogEnd;
-    if (SldF(Loc.TL("Fog start (m)"), ref fs, 10f, 2000f, "%.0f")) { fogStart = MathF.Min(fs, fogEnd - 5f); if (env is not null) { env.FogStart = fogStart; env.WriteFog = true; lightingDirty = true; } }
-    ImGui.SetNextItemWidth(180f * uiScale);
-    if (SldF(Loc.TL("Fog end (m)"), ref fe, 20f, 4000f, "%.0f")) { fogEnd = MathF.Max(fe, fogStart + 5f); if (env is not null) { env.FogEnd = fogEnd; env.WriteFog = true; lightingDirty = true; } }
-    ViewDistanceSlider(writeToLevel: true);
-    ImGui.SetNextItemWidth(180f * uiScale);
-    float night = lightRig.NightAmount;
-    if (SldF(Loc.TL("Preview darkness"), ref night, 0f, 1f, "%.2f")) lightRig.NightAmount = night;
-    Theme.Tip(Loc.T("Editor-only: how far the viewport is pulled down to the level's real light so the lamps read as\nthey will in the game. Set it high once the night preset is on."));
+    // Where the colours came from - a traced bake replaces whatever was set by hand, and used to do so silently.
+    if (RlSettings().Baked && !gameColoursByHand) Theme.Muted(Loc.T("Set by the last traced bake."));
+    else if (lightingDirty) ImGui.TextColored(new Vector4(1f, 0.8f, 0.35f, 1f), Loc.T("Edited by hand - written to Init.con on save. A traced bake will replace them."));
+    else Theme.Muted(Loc.T("As the level has them."));
+}
 
-    // ---- 2. the lights -----------------------------------------------------------------------------------------
-    ImGui.Separator();
-    Theme.Section(Loc.T("2. THE LIGHTS"));
+// A classic look carries the game's colours, not a description of the light. This reads a description off it, so
+// the sliders, the viewport stand-in and a traced bake all show the look that was picked: the sun takes the key
+// light's hue, the sky the ambient's (the horizon the fog's, where it has fog), and the brightness is what the game
+// would draw a sunlit face at (BF1942 doubles its colours).
+void RlFromTimeOfDay(RefractorForge.Formats.Terrain.TimeOfDayPreset p)
+{
+    static Vector3 Hue(Vector3 c) { float m = MathF.Max(c.X, MathF.Max(c.Y, c.Z)); return m > 1e-4f ? c / m : Vector3.One; }
+    var st = RlSettings();
+    var dif = new Vector3(p.Diffuse.X, p.Diffuse.Y, p.Diffuse.Z);
+    var amb = new Vector3(p.Ambient.X + p.GlobalAmbient.X, p.Ambient.Y + p.GlobalAmbient.Y, p.Ambient.Z + p.GlobalAmbient.Z);
+    var sun = Hue(dif); var sky = Hue(amb) * 0.8f;
+    var hor = p.Fog ? Hue(new Vector3(p.FogColor.X, p.FogColor.Y, p.FogColor.Z)) * 0.85f : Vector3.Lerp(sky, Vector3.One, 0.35f);
+    st.SunR = sun.X; st.SunG = sun.Y; st.SunB = sun.Z;
+    st.ZenithR = sky.X; st.ZenithG = sky.Y; st.ZenithB = sky.Z;
+    st.HorizonR = hor.X; st.HorizonG = hor.Y; st.HorizonB = hor.Z;
+    float gain = gameIsBf1942 ? 2f : 1f;
+    float key = MathF.Max(dif.X, MathF.Max(dif.Y, dif.Z)), fill = RefractorForge.Render.EngineLight.Luma(amb);
+    st.Brightness = Math.Clamp((key + fill) * gain, 0.1f, 1.3f);
+    st.SkyStrength = Math.Clamp(fill / MathF.Max(key, 0.02f) * 0.5f, 0.1f, 1.5f);
+}
+
+// Everything the Lighting window can change short of lamps and bakes, as it stood when the level was opened or
+// last saved - what "Reset lighting" goes back to.
+void LightingRemember()
+{
+    lightingAsOpened = new LightingState(System.Text.Json.JsonSerializer.Serialize(RlSettings()), sunOverride, sunAzimuthDeg, sunElevationDeg,
+        sunEdited, env?.WriteSun ?? false, lightGlobalAmb, lightAmb, lightDiffuse, lightSpecular, lightingDirty, gameColoursByHand,
+        fogEnabled, fogColor, fogStart, fogEnd, viewDistance, cloudColor, lightRig.NightAmount,
+        env?.WriteFog ?? false, env?.WriteViewDistance ?? false, gameLighting);
+}
+
+void LightingRestore()
+{
+    if (lightingAsOpened is not { } o) return;
+    try { if (System.Text.Json.JsonSerializer.Deserialize<RefractorForge.Formats.Terrain.DaylightSettings>(o.Daylight) is { } d) lightRig.Daylight = d; }
+    catch { }
+    sunOverride = o.SunOverride; sunAzimuthDeg = o.SunAz; sunElevationDeg = o.SunEl; sunEdited = o.SunEdited; shadowMapDirty = true;
+    lightGlobalAmb = o.GlobalAmb; lightAmb = o.Amb; lightDiffuse = o.Diffuse; lightSpecular = o.Specular;
+    lightingDirty = o.LightingDirty; gameColoursByHand = o.ByHand;
+    fogEnabled = o.FogEnabled; fogColor = o.FogColor; fogStart = o.FogStart; fogEnd = o.FogEnd; viewDistance = o.ViewDistance;
+    cloudColor = o.CloudColor; cloudsDirty = true;
+    lightRig.NightAmount = o.NightAmount;
+    if (env is not null)
+    {
+        env.WriteSun = o.WriteSun;
+        env.FogEnabled = o.FogEnabled; env.FogColor = new Vec3(o.FogColor.X, o.FogColor.Y, o.FogColor.Z); env.FogStart = o.FogStart; env.FogEnd = o.FogEnd;
+        env.ViewDistance = o.ViewDistance; env.WriteFog = o.EnvWriteFog; env.WriteViewDistance = o.EnvWriteView;
+    }
+    rlShow = false; gameLighting = o.GameLighting;
+    BroadcastLight();
+    Toast(Loc.T("Lighting settings are back as they were when the level was opened or last saved."));
+}
+
+// The placed lamps: add, select, edit.
+void LightingLampsSection()
+{
     var presets = RefractorForge.Formats.Terrain.LightPreset.All;
     var presetNames = new string[presets.Count];
     for (int i = 0; i < presets.Count; i++) presetNames[i] = presets[i].Name;
@@ -13082,10 +13276,30 @@ void NightLightingWindow()
         }
         ImGui.PopID();
     }
+}
 
-    // ---- 3. the bake -------------------------------------------------------------------------------------------
-    ImGui.Separator();
-    Theme.Section(Loc.T("3. BAKE"));
+// Fog, view distance and how dark the editor previews a night.
+void LightingFogSection()
+{
+    ImGui.SetNextItemWidth(180f * uiScale);
+    // These write straight into the level, so each one also marks Init.con for the next save - the fog lines were
+    // being set on the level without that, and a fog edited here alone never reached the file.
+    var fc = fogColor; if (Col3(Loc.TL("Fog colour"), ref fc)) { fogColor = fc; fogEnabled = true; if (env is not null) { env.FogColor = new Vec3(fc.X, fc.Y, fc.Z); env.WriteFog = true; lightingDirty = true; } BroadcastLight(); }
+    ImGui.SetNextItemWidth(180f * uiScale);
+    float fs = fogStart, fe = fogEnd;
+    if (SldF(Loc.TL("Fog start (m)"), ref fs, 10f, 2000f, "%.0f")) { fogStart = MathF.Min(fs, fogEnd - 5f); if (env is not null) { env.FogStart = fogStart; env.WriteFog = true; lightingDirty = true; } }
+    ImGui.SetNextItemWidth(180f * uiScale);
+    if (SldF(Loc.TL("Fog end (m)"), ref fe, 20f, 4000f, "%.0f")) { fogEnd = MathF.Max(fe, fogStart + 5f); if (env is not null) { env.FogEnd = fogEnd; env.WriteFog = true; lightingDirty = true; } }
+    ViewDistanceSlider(writeToLevel: true);
+    ImGui.SetNextItemWidth(180f * uiScale);
+    float night = lightRig.NightAmount;
+    if (SldF(Loc.TL("Preview darkness"), ref night, 0f, 1f, "%.2f")) lightRig.NightAmount = night;
+    Theme.Tip(Loc.T("Editor-only: how far the viewport is pulled down to the level's real light so the lamps read as\nthey will in the game. Set it high once the night preset is on."));
+}
+
+// The classic lamp bake: pools in the ground, lamp light in the object lightmaps, glows at the bulbs.
+void LightingNightBakeSection()
+{
     ImGui.SetNextItemWidth(160f * uiScale);
     CboZ(Loc.TL("Quality"), ref nightQuality, Loc.T("Draft - hard shadows") + "\0" + Loc.T("Good - soft shadows") + "\0" + Loc.T("High - softest") + "\0");
     Theme.Tip(Loc.T("Shadow samples per lamp: 1, 4 or 8. Draft is for placing; High for the final bake."));
@@ -13113,9 +13327,6 @@ void NightLightingWindow()
     ImGui.SameLine();
     if (!busy && ImGui.Button(Loc.TL("Remove glows"))) RemoveLampGlows();
     Theme.Muted(Loc.T("The game then shows: dark ambient + lamp pools in the ground + lamp light on lightmapped objects + the glows.\nObjects with no lightmap unwrap (most small props) get no lamp light in either game; their pool still shows on the ground."));
-
-    ImGui.PopTextWrapPos();
-    ImGui.End();
 }
 
 // One button, three stages, each on a worker with progress: pools -> object lightmaps -> glows.
@@ -15410,28 +15621,6 @@ void EnvironmentPanel()
     ImGui.Separator();
     // Battlecraft's light settings: the four renderer.* colours in Init.con. Editing them relights the editor
     // immediately, and the values are written back into Init.con on save.
-    Theme.Section(Loc.T("LIGHTING"));
-    ImGui.Checkbox(Loc.TL("Preview lighting"), ref lightPreview);
-    Theme.Tip(Loc.T("Shade the editor with the level's light colours.\nOff = neutral white light (the old look)."));
-    if (Col3(Loc.TL("Global ambient"), ref lightGlobalAmb)) { lightingDirty = true; BroadcastLight(); }
-    Theme.Tip(Loc.T("renderer.globalAmbientColor - scene-wide fill added to everything."));
-    if (Col3(Loc.TL("Ambient"), ref lightAmb)) { lightingDirty = true; BroadcastLight(); }
-    Theme.Tip(Loc.T("renderer.ambientColor - the sun light's own ambient term."));
-    if (Col3(Loc.TL("Sun diffuse"), ref lightDiffuse)) { lightingDirty = true; BroadcastLight(); }
-    Theme.Tip(Loc.T("renderer.diffuseColor - the key light colour. This is what\nmakes a level read warm or cold."));
-    if (Col3(Loc.TL("Specular"), ref lightSpecular)) { lightingDirty = true; BroadcastLight(); }
-    Theme.Tip(Loc.T("renderer.specularColor - highlight colour on shiny surfaces.\nWritten to Init.con; not previewed in the editor."));
-    if (ImGui.Button(Loc.TL("Reset lighting to level")) && env is not null)
-    {
-        lightGlobalAmb = new Vector3(env.GlobalAmbientColor.X, env.GlobalAmbientColor.Y, env.GlobalAmbientColor.Z);
-        lightAmb = new Vector3(env.AmbientColor.X, env.AmbientColor.Y, env.AmbientColor.Z);
-        lightDiffuse = new Vector3(env.DiffuseColor.X, env.DiffuseColor.Y, env.DiffuseColor.Z);
-        lightSpecular = new Vector3(env.SpecularColor.X, env.SpecularColor.Y, env.SpecularColor.Z);
-        lightingDirty = false;
-        BroadcastLight();   // a reset is an edit as far as everyone else is concerned
-    }
-    if (lightingDirty) ImGui.TextColored(new Vector4(1f, 0.8f, 0.35f, 1f), Loc.T("Edited - written to Init.con on save."));
-
     LightsPanel();
     CombatAreaPanel();
     NotesPanel();
@@ -18569,9 +18758,8 @@ void BuildUi()
                 // no switch to forget - and nothing under one heading touches the other's files. The combined
                 // commands sit last, named as both.
                 // The two lighting windows first: where the light is described, before the bakes that use it.
-                if (ImGui.MenuItem(Loc.TL("Night Lighting..."), null, showNightWindow)) showNightWindow = !showNightWindow;
-                Theme.Tip(Loc.T("Lamps and spots, the night look, and the bake that puts them into the game - all in one window."));
-                if (ImGui.MenuItem(Loc.TL("Realistic Lighting..."), null, showRealLight)) showRealLight = !showRealLight;
+                if (ImGui.MenuItem(Loc.TL("Lighting..."), null, showRealLight)) showRealLight = !showRealLight;
+                Theme.Tip(Loc.T("The light, the lamps, fog, the preview, every bake and the game's own colours - all in one window."));
                 ImGui.Separator();
                 ImGui.TextDisabled(Loc.T("OBJECT LIGHTMAPS"));
                 if (ImGui.MenuItem(Loc.TL("Bake Object Lightmaps"), null, false, so is not null && meshLib is not null && heightmap is not null)) BakeObjectLightmaps();
@@ -18603,7 +18791,7 @@ void BuildUi()
                         }
                     }
                     ImGui.Separator();
-                    if (ImGui.MenuItem(Loc.TL("Realistic Lighting settings..."))) showRealLight = true;
+                    if (ImGui.MenuItem(Loc.TL("Lighting window..."))) showRealLight = true;
                     ImGui.EndMenu();
                 }
                 // Measured across every retail Battlefield Vietnam level: 4,152 object lightmaps, 68% of them
@@ -19131,7 +19319,6 @@ void BuildUi()
     LightmapBakeProgress();
     ShadowBakeProgress();
     BrightenDialog();
-    NightLightingWindow();
     NightBakeProgress();
     RealLightWindow();
     RealLightProgress();
@@ -21533,7 +21720,7 @@ void ApplyTimeOfDay(RefractorForge.Formats.Terrain.TimeOfDayPreset p)
     lightAmb = new Vector3(p.Ambient.X, p.Ambient.Y, p.Ambient.Z);
     lightDiffuse = new Vector3(p.Diffuse.X, p.Diffuse.Y, p.Diffuse.Z);
     lightSpecular = new Vector3(p.Specular.X, p.Specular.Y, p.Specular.Z);
-    lightingDirty = true;
+    lightingDirty = true; gameColoursByHand = true;
     fogEnabled = p.Fog;
     fogColor = new Vector3(p.FogColor.X, p.FogColor.Y, p.FogColor.Z);
     fogStart = p.FogStart; fogEnd = p.FogEnd;
@@ -22285,15 +22472,22 @@ void LightmapQualityForGame()
 // that then gets baked.
 void LightsPanel()
 {
-    Theme.Section(Loc.T("NIGHT LIGHTING"));
-    Theme.Muted(string.Format(Loc.T("{0} placed light(s)"), lightRig.Lights.Count));
-    if (ImGui.Button(Loc.TL("Open Night Lighting..."))) showNightWindow = true;
-    ImGui.SameLine();
-    if (ImGui.Button(Loc.TL("Open Realistic Lighting..."))) showRealLight = true;
-    Theme.Tip(Loc.T("Lamps and spots, the night look, and the bake that puts them into the game - all in one window."));
+    // The right panel keeps a summary and the way in; every lighting control lives in the Lighting window.
+    Theme.Section(Loc.T("LIGHTING"));
+    ImGui.PushTextWrapPos(0f);
+    Theme.Muted(string.Format(Loc.T("Sun {0}, ambient {1}; {2} placed light(s)."), RlV(lightDiffuse), RlV(lightAmb + lightGlobalAmb), lightRig.Lights.Count));
+    ImGui.PopTextWrapPos();
+    if (ImGui.Button(Loc.TL("Open Lighting..."))) showRealLight = true;
+    Theme.Tip(Loc.T("The light, the lamps, fog, the preview, every bake and the game's own colours - all in one window."));
+    ImGui.Checkbox(Loc.TL("Preview lighting"), ref lightPreview);
+    Theme.Tip(Loc.T("Shade the editor with the level's light colours.\nOff = neutral white light (the old look)."));
     ImGui.SameLine();
     ImGui.Checkbox(Loc.TL("Show light markers"), ref showLightGizmos);
+}
 
+// Object lightmaps, the sun's shadow and the ground bakes, the classic way.
+void LightingClassicBakeSection()
+{
     // ---- Object lightmaps: one process ---------------------------------------------------------------------------
     ImGui.Separator();
     Theme.Section(Loc.T("OBJECT LIGHTMAPS"));

@@ -342,6 +342,22 @@ what you see is where the game plants every tree and tuft.
 
 ## 7. Environment & lighting (Inspector)
 
+**All lighting is in one window: Window ▸ Lighting** (also Tools ▸ Lighting ▸ Lighting..., and **Open Lighting...**
+in the Inspector). It replaces the separate Realistic Lighting and Night Lighting windows and the four colour
+pickers that used to sit in the Inspector. Top to bottom:
+
+- **The light** - presets, where the sun stands, sun and sky colours, brightness. This is where you describe the light.
+  *Classic looks* are the older night presets, which set the game's colours, fog and view distance directly.
+- **Lamps** - place, select and edit the placed lights.
+- **Fog and view distance**.
+- **Preview** - the ray-traced picture of the current view, and the live traced view.
+- **Bake - traced (realistic)** - the whole level, or the object lightmaps only.
+- **Bake - classic (not traced)** - the older object-lightmap, sun-shadow, ground and lamp bakes.
+- **Game colours (advanced)** - the four colours the game reads from `Init.con`. A traced bake sets them, and the
+  section says whether they came from the last bake or were edited by hand; hand edits are still possible.
+
+Where the sections below name "the Realistic Lighting window" or "Night Lighting", they mean this window.
+
 - **Water** — a map can have **two** bodies and each is edited on its own:
   - **Surface water** — level, colour, deep colour, transparency (written to the level's `water.*` lines), and on
     BfVietnam **Reflectivity** and **Opacity** from `levelWater.rs`. The viewport plays the game's own water
@@ -435,7 +451,7 @@ what you see is where the game plants every tree and tuft.
     - bake afterwards with the **Realistic** quality: such a copy's lightmap is solved per colour channel and
       written as a 24-bit file, so a lamp's colour and the light inside a hangar reach the game;
     - a 24-bit lightmap costs the game about four times the memory of an 8-bit one, and a level with too many
-      does not load. The bake keeps them within 500 MB: a map with no colour in it is written 8-bit, and the
+      does not load. The bake keeps them within 750 MB: a map with no colour in it is written 8-bit, and the
       largest of the rest are halved until they fit. The bake summary says how many were reduced;
     - a level whose copies were made the older way shows **Rebuild the existing copies**;
     - what it costs: the copies lose their specular highlight and normal map, and about 3 in 100 retail meshes
@@ -592,6 +608,13 @@ itself into the maps, in colour (24-bit) - none of the limits above apply to it:
 lamp's colour all come out as traced. Everything without a lightmap unwrap - most props on a retail level, soldiers,
 vehicles - is lit by the level's sun and its two ambients, unshadowed; the bake sets those to the pair closest to
 the daylight. The ground is baked the same way as on BfVietnam.
+
+**How sharp a baked shadow can be.** At Good and High the traced bake traces the sun's shadow on the ground at the
+ground picture's own resolution - 25 cm a texel on a 2 km level, the same as the game's shadow bits (Draft uses 50 cm
+and is about three times faster). An object's lightmap is sized so a metre of its surface gets about 25 texels, up
+to the engine's limit of 1024 across; most retail buildings reach that limit and get 7-15 texels a metre (a shadow
+edge of 7-15 cm), which is the sharpest the game can show on them. The live traced view traces every screen pixel,
+so up close it will always look a little crisper than any bake.
 
 **The live traced view and your graphics card.** On a dedicated card with hardware ray tracing (an RTX or
 RX 6000-class card) the traced view runs on Vulkan ray queries: the same light, traced by the card's ray-tracing

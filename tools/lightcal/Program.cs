@@ -908,6 +908,93 @@ if (cmd == "variant")
     return;
 }
 
+if (cmd == "groundtime")
+{
+    // groundtime <ArchivesDir> <levelName> <size...> : how long the traced bake's ground stage takes at each size
+    // (texels across the world for the sun's shadow), with the High budget, and how sharp a shadow edge comes out.
+    string arcDir = args[1], lvl = args[2];
+    bool Is(string f, string stem) { var n = Path.GetFileNameWithoutExtension(f); return n.Equals(stem, StringComparison.OrdinalIgnoreCase) || (n.StartsWith(stem + "_", StringComparison.OrdinalIgnoreCase) && n[(stem.Length + 1)..].All(char.IsDigit)); }
+    string game = Directory.Exists(Path.Combine(arcDir, "bf1942", "levels")) ? "bf1942" : "BfVietnam";
+    var levelRfas = Directory.GetFiles(Path.Combine(arcDir, game, "levels"), "*.rfa").Where(f => Is(f, lvl)).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+    var top = Directory.GetFiles(arcDir, "*.rfa").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+    var meshA = top.Where(f => Is(f, "standardMesh") || Is(f, "Objects") || Is(f, "treeMesh")).Concat(levelRfas).ToArray();
+    var loaded = LevelArchive.FromRfa(levelRfas);
+    var lib = MeshLibrary.Open(meshA);
+    var envS = loaded.Environment;
+    var toSun = envS is null ? Vector3.Normalize(new Vector3(-0.5f, 0.8f, -0.35f)) : Vector3.Normalize(new Vector3(envS.SunDirection.X, envS.SunDirection.Y, envS.SunDirection.Z));
+    var day = new Daylight { ToSun = toSun }.Build();
+    var built = LightScene.Build(loaded.Heightmap, loaded.Config, null, loaded.StaticObjects, lib);
+    Console.WriteLine($"{lvl}: world {loaded.Config.WorldSize} m, {Environment.ProcessorCount} threads");
+    foreach (var a in args.Skip(3))
+    {
+        int size = int.Parse(a);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var res = GroundLightBake.Bake(built.Scene!, day, loaded.Heightmap, loaded.Config, built.TerrainStride, size,
+                                       new LightTracer.Budget(8, 48, 2), 2, 2);
+        Console.WriteLine($"  {size}: {sw.Elapsed.TotalSeconds:0.0} s, {loaded.Config.WorldSize * 100.0 / size:0.0} cm a texel, {res!.ShadowShare:P1} in shadow, {res.Sun.Length / 1048576.0:0} MB");
+    }
+    return;
+}
+
+if (cmd == "lmdensity")
+{
+    // lmdensity <ArchivesDir> <levelName> [texelsPerMetre maxSize] : for every lightmapped object, the map size the
+    // bake picks (by the mesh's longest side, as the editor does) and how many texels a metre of its SURFACE really
+    // gets through its unwrap - which is what decides how sharp a shadow on it can be.
+    string arcDir = args[1], lvl = args[2];
+    float tpm = args.Length > 3 ? float.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture) : 40f;
+    int maxSize = args.Length > 4 ? int.Parse(args[4]) : 1024;
+    bool Is(string f, string stem) { var n = Path.GetFileNameWithoutExtension(f); return n.Equals(stem, StringComparison.OrdinalIgnoreCase) || (n.StartsWith(stem + "_", StringComparison.OrdinalIgnoreCase) && n[(stem.Length + 1)..].All(char.IsDigit)); }
+    string game = Directory.Exists(Path.Combine(arcDir, "bf1942", "levels")) ? "bf1942" : "BfVietnam";
+    var levelRfas = Directory.GetFiles(Path.Combine(arcDir, game, "levels"), "*.rfa").Where(f => Is(f, lvl)).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+    var top = Directory.GetFiles(arcDir, "*.rfa").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+    var meshA = top.Where(f => Is(f, "standardMesh") || Is(f, "Objects") || Is(f, "treeMesh")).Concat(levelRfas).ToArray();
+    var loaded = LevelArchive.FromRfa(levelRfas);
+    var lib = MeshLibrary.Open(meshA);
+    var rows = new List<(string Mesh, float Extent, int Size, double Area, double UvShare, double Tpm)>();
+    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var o in loaded.StaticObjects.Objects)
+        foreach (var mn in lib.LodGeometryNames(o.Template).Take(1))
+        {
+            if (!seen.Add(mn) || !lib.TryGet(mn, out var m) || m.LightmapUvs is not { Length: > 0 } uv) continue;
+            var pos = m.Positions;
+            var lo = new Vector3(float.MaxValue); var hi = new Vector3(float.MinValue);
+            foreach (var q in pos) { lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q); }
+            float extent = MathF.Max(hi.X - lo.X, MathF.Max(hi.Y - lo.Y, hi.Z - lo.Z));
+            int want = (int)MathF.Round(extent * tpm), p2 = 64;
+            while (p2 < want && p2 < maxSize) p2 <<= 1;
+            int size = Math.Clamp(p2, 64, maxSize);
+            int si = Array.IndexOf(args, "--surface");
+            if (si > 0) {
+                float target = float.Parse(args[si + 1], System.Globalization.CultureInfo.InvariantCulture);
+                double ar = 0, ua = 0;
+                foreach (var part in m.Parts) for (int t = 0; t + 2 < part.Indices.Length; t += 3) { int a0 = part.Indices[t], b0 = part.Indices[t + 1], c0 = part.Indices[t + 2]; if (a0 >= pos.Length || b0 >= pos.Length || c0 >= pos.Length || a0 >= uv.Length || b0 >= uv.Length || c0 >= uv.Length) continue; ar += Vector3.Cross(pos[b0] - pos[a0], pos[c0] - pos[a0]).Length() * 0.5; var f1 = uv[b0] - uv[a0]; var f2 = uv[c0] - uv[a0]; ua += MathF.Abs(f1.X * f2.Y - f1.Y * f2.X) * 0.5; }
+                if (ar > 0 && ua > 1e-6) { double side = Math.Sqrt(ar / ua) * target; int q2 = 64; while (q2 < side && q2 < maxSize) q2 <<= 1; size = Math.Max(size, Math.Min(q2, maxSize)); }
+            }
+            double area = 0, uvArea = 0;
+            foreach (var part in m.Parts)
+                for (int t = 0; t + 2 < part.Indices.Length; t += 3)
+                {
+                    int a = part.Indices[t], b = part.Indices[t + 1], c = part.Indices[t + 2];
+                    if (a >= pos.Length || b >= pos.Length || c >= pos.Length || a >= uv.Length || b >= uv.Length || c >= uv.Length) continue;
+                    area += Vector3.Cross(pos[b] - pos[a], pos[c] - pos[a]).Length() * 0.5;
+                    var e1 = uv[b] - uv[a]; var e2 = uv[c] - uv[a];
+                    uvArea += MathF.Abs(e1.X * e2.Y - e1.Y * e2.X) * 0.5;
+                }
+            if (area <= 0 || uvArea <= 0) continue;
+            double texels = uvArea * size * (double)size;
+            rows.Add((mn, extent, size, area, uvArea, Math.Sqrt(texels / area)));
+        }
+    Console.WriteLine($"{lvl}: {rows.Count} lightmapped meshes at {tpm} texels/m by longest side, max {maxSize}");
+    Console.WriteLine($"{"mesh",-34} {"side m",7} {"map",5} {"surface m2",11} {"uv used",8} {"texels/m on surface",20}");
+    foreach (var r in rows.OrderBy(r => r.Tpm))
+        Console.WriteLine($"{r.Mesh,-34} {r.Extent,7:0.0} {r.Size,5} {r.Area,11:0} {r.UvShare,8:P0} {r.Tpm,12:0.0}  ({100.0 / r.Tpm:0.0} cm a texel)");
+    var sorted = rows.Select(r => r.Tpm).OrderBy(v => v).ToArray();
+    if (sorted.Length > 0)
+        Console.WriteLine($"median {sorted[sorted.Length / 2]:0.0} texels/m; at the 1024 cap: {rows.Count(r => r.Size >= maxSize)} of {rows.Count}");
+    return;
+}
+
 if (cmd == "vktrace")
 {
     // vktrace <ArchivesDir> <levelName> <outDir> [eyeX eyeY eyeZ targetX targetY targetZ] : the Vulkan traced view on a

@@ -49,7 +49,8 @@ runtime, with a dark, Battlecraft-style Dear ImGui interface.
   shaped fog, darkness and lamp shafts as a lattice of nearly transparent planes. **Battlefield 1942** is solved
   against its own measurements: a lightmapped object there is texture x 2 x lightmap and nothing else, so the bake
   writes the traced light itself into 24-bit colour lightmaps. Picking a preset or moving a slider lights the
-  viewport with that sun and sky at once.
+  viewport with that sun and sky at once. Everything lighting - presets, lamps, fog, preview, the traced and the classic bakes and
+  the game's own colours - is in one **Lighting** window, with a reset to the level's saved state.
 - **Lighting** — real-time sun control + shadow mapping, plus **bake-to-game**: terrain sun shadows
   (`LightmapShadowBits.lsb`, byte-exact), per-object lightmaps, and minimap generation.
 - **Environment** — water colour/level/textures, sun azimuth/elevation, fog, skybox import, animated

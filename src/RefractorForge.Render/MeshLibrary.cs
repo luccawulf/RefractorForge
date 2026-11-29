@@ -67,6 +67,8 @@ public sealed class MeshLibrary
         /// <summary>The shader's <c>selfillum</c>. At 1 on a mesh without a tangent frame the game draws the part as
         /// texture x (lightmap + LMambient) - a lightmap-only copy.</summary>
         public Vector3 SelfIllum { get; init; }
+        /// <summary>The shader's <c>materialAmbient</c> (1 when unstated) - what scales the level's ambient.</summary>
+        public Vector3 Ambient { get; init; } = Vector3.One;
     }
 
     /// <summary>A flattened, render-ready mesh: engine-space positions, per-vertex UVs, and per-material parts.</summary>
@@ -1934,7 +1936,7 @@ public sealed class MeshLibrary
                                        Opacity: blend ? sh?.Opacity : null,
                                        DepthWrite: sh?.DepthWrite != false,
                                        TwoSided: sh?.TwoSided == true, Unlit: sh?.Unlit == true, Additive: sh?.Additive == true)
-                      { Diffuse = sh?.Diffuse ?? Vector3.One, SelfIllum = sh?.SelfIllum ?? Vector3.Zero });
+                      { Diffuse = sh?.Diffuse ?? Vector3.One, SelfIllum = sh?.SelfIllum ?? Vector3.Zero, Ambient = sh?.Ambient ?? Vector3.One });
         }
         if (parts.Count == 0) return null;
         return new Mesh(pos.ToArray(), uvs.ToArray(), parts.ToArray())
