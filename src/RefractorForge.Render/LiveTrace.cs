@@ -40,9 +40,12 @@ public sealed class LiveTraceScene
 
     /// <summary>Pack a built scene. Null when it has no geometry.</summary>
     public static LiveTraceScene? From(LightScene.Built built)
+        => built.Scene is null ? null : From(built.Scene, built.Stats.TerrainTriangles);
+
+    /// <summary>Pack a ray scene as it is - the traced bake's own, so the card traces exactly what the CPU would.</summary>
+    /// <param name="terrainTris">How many of its first triangles are terrain (only the traced view reads it).</param>
+    public static LiveTraceScene From(RayScene rs, int terrainTris = 0)
     {
-        var rs = built.Scene;
-        if (rs is null) return null;
         var f = rs.ExportFlat();
         var s = new LiveTraceScene
         {
@@ -51,7 +54,7 @@ public sealed class LiveTraceScene
             Tris = new float[f.A.Length * 16],
             Index = (int[])f.Index.Clone(),
             Root = f.Root,
-            TerrainTris = built.Stats.TerrainTriangles,
+            TerrainTris = terrainTris,
         };
         for (int i = 0; i < f.Nodes.Length; i++)
         {
@@ -137,6 +140,9 @@ public static class LiveTraceKernel
                                 float Exposure, float Gamma, float BounceGain, int Bounces,
                                 float WorldSize, Lamp[] Lamps, Texture2D? Ground)
     {
+        /// <summary>LightRig.LampBounce: how much of the lamps' light bounces, 0..1.</summary>
+        public float LampBounce { get; init; } = 1f;
+
         public static Params From(DaylightModel day, LightRig? rig, Matrix4x4 viewProj, Vector3 camPos, int width, int height,
                                   Texture2D? ground, float worldSize, int bounces = 2)
         {
@@ -145,7 +151,7 @@ public static class LiveTraceKernel
             return new Params(inv, camPos, width, height, day.ToSun, day.SunIrradiance, half <= 1e-6f ? 0f : MathF.Tan(half),
                               day.SkyZenithRadiance, day.SkyHorizonRadiance, day.GroundRadiance,
                               day.Exposure, day.DisplayGamma, MathF.Max(day.Settings.BounceStrength, 0f), Math.Clamp(bounces, 0, 3),
-                              worldSize, LiveTraceKernel.Lamps(rig, camPos), ground);
+                              worldSize, LiveTraceKernel.Lamps(rig, camPos), ground) { LampBounce = Math.Clamp(rig?.LampBounce ?? 1f, 0f, 1f) };
         }
     }
 
@@ -490,7 +496,7 @@ public static class LiveTraceKernel
                     if (p.Lamps.Length > 0)
                     {
                         var lamp = Lamps(s, p, bp, bn, 0, Mix(ps, (uint)(depth * 2 + 201)));
-                        if (lamp.X + lamp.Y + lamp.Z > 0f) radiance += throughput * FromDisplay(p, lamp) * (1f / MathF.PI);
+                        if (lamp.X + lamp.Y + lamp.Z > 0f) radiance += throughput * FromDisplay(p, lamp) * (p.LampBounce / MathF.PI);
                     }
                     Basis(bn, out var hu, out var hv);
                     float e1 = Hash01(Mix(ps, (uint)(depth * 2 + 101))), e2 = Hash01(Mix(ps, (uint)(depth * 2 + 102)));

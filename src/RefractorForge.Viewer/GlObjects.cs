@@ -15,7 +15,7 @@ namespace RefractorForge.Viewer;
 public sealed class GlObjects
 {
     private struct Part { public int Offset; public int Count; public Vector3 Color; public uint Tex; public bool AlphaTest; public bool Blend; public float? AlphaRef; public bool Foliage; public float? Opacity; public bool DepthWrite;
-                          public Vector3 MatDif; public Vector3 SelfIllum; public Vector3 MatAmb; }
+                          public Vector3 MatDif; public Vector3 SelfIllum; public Vector3 MatAmb; public string? LmKey; }
 
     /// <summary>The shader's uAlphaTest mode for a part, plus its alpha-test threshold. Mode picks OUTPUT and
     /// LIGHTING; the threshold is independent and applies in every mode, because a blended material can carry an
@@ -73,6 +73,10 @@ public sealed class GlObjects
     /// (EngineLight.StaticShare). Null, or no entry, is the whole light. Ignored for an instance drawn with a
     /// lightmap - the game does the same.</summary>
     public Dictionary<int, float>? LightShares;
+    /// <summary>The Appearance panel's brightness for a placement (object index, template): the level, and 1 for a
+    /// selfillum on its shader or 2 for a lifted lightmap floor; 0 for none. Previewed while it is being set, and kept
+    /// once applied, because the editor does not re-read a changed shader until the level is opened again.</summary>
+    public Func<int, string, (float Level, int Kind)>? IllumFor;
 
     /// <summary>The radius the game samples the terrain with for this template (EngineLight.StaticRadius), or 0.</summary>
     public float StaticRadius(string tmpl)
@@ -101,6 +105,8 @@ public sealed class GlObjects
     // Per-instance baked object lightmaps: objIndex -> GL texture (the ObjectLightMaps/*.tga matched to that placement).
     // Sampled via the mesh's 2nd UV channel; bound per-instance in Draw when ShowLightmaps is on.
     private readonly Dictionary<int, uint> _instLightmap = new();
+    // (instance, part mesh) -> that child mesh's own lightmap; see MeshLibrary.MaterialPart.LightmapKey.
+    private readonly Dictionary<(int Obj, string Key), uint> _partLightmap = new();
     private bool _haveLightmaps;
     public bool ShowLightmaps = true;
     /// <summary>Battlecraft's "View as Detail Mesh": draw every part in its flat material colour instead of its
@@ -131,6 +137,7 @@ public sealed class GlObjects
                                    RefractorForge.Render.MeshLibrary? meshLib = null)
     {
         _instLightmap.Clear();
+        _partLightmap.Clear();
         _haveLightmaps = false;
         if (lightmaps is null || lightmaps.Count == 0) return;
         var objs = objects.Objects;
@@ -147,10 +154,13 @@ public sealed class GlObjects
                 if (!string.IsNullOrEmpty(g) && !g.Equals(o.Template, StringComparison.OrdinalIgnoreCase))
                     lm = lightmaps.Match(g, o.Position.X, o.Position.Y, o.Position.Z);
             }
-            if (lm is null) continue;
-            _instLightmap[objIndex] = GlTextureFor(gl, lm);   // GlTextureFor dedupes by Texture2D bitmap
+            if (lm is not null) _instLightmap[objIndex] = GlTextureFor(gl, lm);   // GlTextureFor dedupes by Texture2D bitmap
+            if (_templates.TryGetValue(o.Template, out var gt))
+                foreach (var key in gt.Parts.Select(p => p.LmKey).Where(k => k is not null).Distinct(StringComparer.OrdinalIgnoreCase))
+                    if (lightmaps.Match(key!, o.Position.X, o.Position.Y, o.Position.Z) is { } plm)
+                        _partLightmap[(objIndex, key!.ToLowerInvariant())] = GlTextureFor(gl, plm);
         }
-        _haveLightmaps = _instLightmap.Count > 0;
+        _haveLightmaps = _instLightmap.Count > 0 || _partLightmap.Count > 0;
     }
 
     public void Sync(StaticObjectsFile objects)
@@ -381,6 +391,7 @@ public sealed class GlObjects
         int uLightCut = gl.GetUniformLocation(prog, "uLightCut");
         int uMatDif = gl.GetUniformLocation(prog, "uMatDif"), uSelfIllum = gl.GetUniformLocation(prog, "uSelfIllum");
         int uMatAmb = gl.GetUniformLocation(prog, "uMatAmb");
+        int uIllumPrev = gl.GetUniformLocation(prog, "uIllumPrev");
         if (uLm >= 0) gl.Uniform1(uLm, 1);
         bool lmOn = ShowLightmaps && _haveLightmaps && uHasLm >= 0;
         foreach (var (tmpl, world, objIndex) in Placements)
@@ -398,12 +409,22 @@ public sealed class GlObjects
             Vector3 tint = isLocked ? (isSel ? lockedSelTint : lockedTint)
                          : isPrimary ? highlightTint : isSel ? secondary : Vector3.One;
             gl.Uniform3(uTint, tint.X, tint.Y, tint.Z);
-            if (uHasLm >= 0)
+            uint instLm = 0;
+            bool hasInstLm = lmOn && _instLightmap.TryGetValue(objIndex, out instLm);
+            uint boundLm = uint.MaxValue;
+            // The map for one part: its own mesh's when it has one, else the object's.
+            void BindLm(string? key)
             {
-                if (lmOn && _instLightmap.TryGetValue(objIndex, out var lmTex))
+                if (uHasLm < 0) return;
+                uint want = 0;
+                if (lmOn && key is not null && _partLightmap.TryGetValue((objIndex, key.ToLowerInvariant()), out var pt)) want = pt;
+                else if (hasInstLm) want = instLm;
+                if (want == boundLm) return;
+                boundLm = want;
+                if (want != 0)
                 {
                     gl.ActiveTexture(TextureUnit.Texture1);
-                    gl.BindTexture(TextureTarget.Texture2D, lmTex);
+                    gl.BindTexture(TextureTarget.Texture2D, want);
                     gl.ActiveTexture(TextureUnit.Texture0);
                     gl.Uniform1(uHasLm, 1);
                 }
@@ -412,9 +433,15 @@ public sealed class GlObjects
             if (uVertexLit >= 0) gl.Uniform1(uVertexLit, t.VertexLit ? 1 : 0);
             if (uLightCut >= 0)
                 gl.Uniform1(uLightCut, LightShares is not null && !_instLightmap.ContainsKey(objIndex) && LightShares.TryGetValue(objIndex, out float share) ? 1f - share : 0f);
+            if (uIllumPrev >= 0)
+            {
+                var (lv, kind) = IllumFor?.Invoke(objIndex, tmpl) ?? (0f, 0);
+                gl.Uniform2(uIllumPrev, lv, (float)kind);
+            }
             gl.BindVertexArray(t.Vao);
             foreach (var part in t.Parts)
             {
+                BindLm(part.LmKey);
                 if (uMatDif >= 0) gl.Uniform3(uMatDif, part.MatDif.X, part.MatDif.Y, part.MatDif.Z);
                 if (uSelfIllum >= 0) gl.Uniform3(uSelfIllum, part.SelfIllum.X, part.SelfIllum.Y, part.SelfIllum.Z);
                 if (uMatAmb >= 0) gl.Uniform3(uMatAmb, part.MatAmb.X, part.MatAmb.Y, part.MatAmb.Z);
@@ -439,6 +466,7 @@ public sealed class GlObjects
             if (uMatAmb >= 0) gl.Uniform3(uMatAmb, 1f, 1f, 1f);
             if (uVertexLit >= 0) gl.Uniform1(uVertexLit, 0);   // growth, the model viewer and markers share this program
             if (uLightCut >= 0) gl.Uniform1(uLightCut, 0f);
+            if (uIllumPrev >= 0) gl.Uniform2(uIllumPrev, 0f, 0f);
             gl.DepthMask(true);   // a depthWrite-false material must not leak out of this pass
     }
 
@@ -577,7 +605,7 @@ public sealed class GlObjects
             int off = allIdx.Count;
             foreach (var ix in part.Indices) allIdx.Add((uint)ix);
             uint tex = part.Texture is { } bmp ? GlTextureFor(gl, bmp, part.AlphaTest) : 0u;
-            parts.Add(new Part { Offset = off, Count = part.Indices.Length, Color = part.Color, Tex = tex, AlphaTest = part.AlphaTest, Blend = part.Blend, AlphaRef = part.AlphaRef, Foliage = part.Foliage, Opacity = part.Opacity, DepthWrite = part.DepthWrite, MatDif = part.Diffuse, SelfIllum = part.SelfIllum, MatAmb = part.Ambient });
+            parts.Add(new Part { Offset = off, Count = part.Indices.Length, Color = part.Color, Tex = tex, AlphaTest = part.AlphaTest, Blend = part.Blend, AlphaRef = part.AlphaRef, Foliage = part.Foliage, Opacity = part.Opacity, DepthWrite = part.DepthWrite, MatDif = part.Diffuse, SelfIllum = part.SelfIllum, MatAmb = part.Ambient, LmKey = part.LightmapKey });
         }
         // Blended parts go LAST, whatever order the mesh listed them in. The assault Huey puts its canopy FIRST,
         // so the glass was composited against the sky and the opaque fuselage then drew straight over it - and,

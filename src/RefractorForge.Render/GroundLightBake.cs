@@ -258,6 +258,43 @@ public static class GroundLightBake
     }
 
     /// <summary>
+    /// The ground picture at another size, bilinear - for the copy kept before the first bake, when the ground has
+    /// since been saved larger.
+    ///
+    /// <para>A bake saves the ground tiles large enough to hold its detail (al_vietnas went from 512 to 1024 px tiles),
+    /// so after a save and a reload the ground is bigger than the copy kept before the first bake. The copy used to be
+    /// passed over then, and the bake started from the ground AS IT WAS - which already carried every earlier bake, so
+    /// each bake darkened it again (measured on al_vietnas: brightness 56, 37, 31, 26, 23, 20 over six saves). Scaling
+    /// the copy up loses nothing: it holds every texel the original tiles had.</para>
+    /// </summary>
+    public static Texture2D ScaledTo(Texture2D src, int width, int height)
+    {
+        if (src.Width == width && src.Height == height) return src;
+        var dst = new byte[width * height * 4];
+        var s = src.Rgba; int sw = src.Width, sh = src.Height;
+        float fx = sw / (float)width, fy = sh / (float)height;
+        Parallel.For(0, height, y =>
+        {
+            float sy = (y + 0.5f) * fy - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(sy), 0, sh - 1), y1 = Math.Min(y0 + 1, sh - 1);
+            float ty = Math.Clamp(sy - y0, 0f, 1f);
+            for (int x = 0; x < width; x++)
+            {
+                float sx = (x + 0.5f) * fx - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(sx), 0, sw - 1), x1 = Math.Min(x0 + 1, sw - 1);
+                float tx = Math.Clamp(sx - x0, 0f, 1f);
+                int a = (y0 * sw + x0) * 4, b = (y0 * sw + x1) * 4, c = (y1 * sw + x0) * 4, d = (y1 * sw + x1) * 4, o = (y * width + x) * 4;
+                for (int k = 0; k < 4; k++)
+                {
+                    float top = s[a + k] + (s[b + k] - s[a + k]) * tx, bot = s[c + k] + (s[d + k] - s[c + k]) * tx;
+                    dst[o + k] = (byte)Math.Clamp((int)MathF.Round(top + (bot - top) * ty), 0, 255);
+                }
+            }
+        });
+        return new Texture2D(width, height, dst);
+    }
+
+    /// <summary>
     /// The ground as it was before the editor's OLDER bakes went into it, worked back from the records those bakes
     /// kept: the sun-shadow factor (<see cref="LightBake.ShadowFactorMap"/>) is divided out and the light-pool factor
     /// (<see cref="LightBake.PoolFactorMap"/>) taken off.

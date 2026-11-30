@@ -155,6 +155,9 @@ public static class LightmapReady
         /// <summary>How the copies were made to take their light from the lightmap alone, or null for copies that
         /// only gained an unwrap.</summary>
         public LightOnly? Only { get; init; }
+        /// <summary>Copied geometries cut into pieces by <see cref="Mesh.MeshSplitter"/>, each with its own lightmap:
+        /// geometry -> number of pieces. Every run draws such a geometry as its pieces again (see <see cref="Emit"/>).</summary>
+        public IReadOnlyDictionary<string, int> Splits { get; init; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>The manifest lines at the top of the copies' <c>Objects.con</c>. Missing or foreign text reads as empty.</summary>
@@ -164,6 +167,7 @@ public static class LightmapReady
         var copies = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var geoms = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         LightOnly? only = null;
+        var splits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var raw in (objectsCon ?? "").Split('\n'))
         {
             var line = raw.Trim();
@@ -175,9 +179,11 @@ public static class LightmapReady
             else if (t[0].Equals("placed", StringComparison.OrdinalIgnoreCase)) placed[t[1]] = t[2];
             else if (t[0].Equals("copy", StringComparison.OrdinalIgnoreCase)) copies[t[1]] = t[2];
             else if (t[0].Equals("geometry", StringComparison.OrdinalIgnoreCase)) geoms[t[1]] = t[2];
+            else if (t[0].Equals("split", StringComparison.OrdinalIgnoreCase)
+                     && int.TryParse(t[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n >= 2) splits[t[1]] = n;
         }
         foreach (var kv in placed) copies.TryAdd(kv.Key, kv.Value);
-        return new Manifest(placed, copies, geoms) { Only = only };
+        return new Manifest(placed, copies, geoms) { Only = only, Splits = splits };
     }
 
     /// <summary>The name a patched copy of <paramref name="geometry"/> gets: the earlier run's name if there was one,
@@ -378,7 +384,68 @@ public static class LightmapReady
         }
         foreach (var t in placed.Keys) Collect(t, 0);
 
+        // Copies an EARLIER run made that this run cannot make again - its original's definition or mesh did not
+        // resolve this time - are carried over exactly as they were. The copies' scripts are written whole on every
+        // run, and leaving one out while the map's placements still point at it deletes those objects from the game:
+        // al_vietnas lost its DC street lamps, walls and towers, crates, barrels and ladders - 19 types - that way
+        // (2026-11-29). Their meshes are already in the level; only the scripts are carried.
+        var emittedObjs = new HashSet<string>(order.Select(CopyName), StringComparer.OrdinalIgnoreCase);
+        var emittedGeos = new HashSet<string>(patch.Values.Select(p => p.Copy), StringComparer.OrdinalIgnoreCase);
+        var keptObjs = new List<TemplateScripts.Def>();
+        var keptGeos = new List<TemplateScripts.Def>();
+        var keptManifest = new List<string>();
+        var keptPlaced = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool Keep(string copy, int depth)
+        {
+            if (depth > 24) return false;
+            if (emittedObjs.Contains(copy)) return true;
+            var d = ts.Object(copy);
+            if (d is null || !previous.IsOurs(copy)) return false;
+            emittedObjs.Add(copy);
+            keptObjs.Add(d);
+            foreach (var line in d.Lines)
+            {
+                var (cmd, arg) = TemplateScripts.Command(line);
+                string name = TemplateScripts.FirstToken(arg);
+                if (cmd.Equals("geometry", StringComparison.OrdinalIgnoreCase) && !emittedGeos.Contains(name)
+                    && previous.Geometries.FirstOrDefault(kv => kv.Value.Equals(name, StringComparison.OrdinalIgnoreCase)) is { Key: not null } g
+                    && ts.Geometry(name) is { } gd)
+                {
+                    emittedGeos.Add(name);
+                    keptGeos.Add(gd);
+                    keptManifest.Add($"{Tag} geometry {g.Key} {g.Value}");
+                }
+                else if (cmd.Equals("addTemplate", StringComparison.OrdinalIgnoreCase)
+                         && previous.Copies.FirstOrDefault(kv => kv.Value.Equals(name, StringComparison.OrdinalIgnoreCase)) is { Key: not null } c
+                         && !previous.Placed.ContainsKey(c.Key) && Keep(name, depth + 1))
+                    keptManifest.Add($"{Tag} copy {c.Key} {c.Value}");
+            }
+            return true;
+        }
+        foreach (var kv in previous.Placed.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (placed.ContainsKey(kv.Key)) continue;
+            if (!Keep(kv.Value, 0)) continue;
+            keptPlaced[kv.Key] = kv.Value;
+            keptManifest.Add($"{Tag} placed {kv.Key} {kv.Value}");
+            skipped.Add($"{kv.Key}: could not be made again, so its earlier copy {kv.Value} is kept as it was");
+        }
+
         var crlf = "\r\n";
+
+        // SPLIT geometries (Mesh.MeshSplitter): drawn as their pieces, each with its own lightmap. The template that
+        // used the whole mesh takes piece 0 - it keeps its name, its collision (piece 0 carries all of it) and so
+        // anything bound to it by name - and the other pieces become children at its origin. This is written from the
+        // manifest on every run, so making more objects lightmap-ready never quietly puts the whole mesh back.
+        var splits = previous.Splits;
+        var splitOwners = new List<(string Owner, string Geometry)>();
+        List<string> SplitBody(string owner, IEnumerable<string> lines)
+        {
+            var res = SplitTemplateBody(owner, lines, splits, out var g);
+            if (g is not null && !splitOwners.Any(o => o.Owner.Equals(owner, StringComparison.OrdinalIgnoreCase))) splitOwners.Add((owner, g));
+            return res;
+        }
+
         var objs = new StringBuilder();
         objs.Append("rem RefractorForge: lightmap-ready copies of objects whose meshes had no lightmap unwrap.").Append(crlf);
         objs.Append("rem Each is its original definition line for line; only the names of patched meshes and copied children differ.").Append(crlf);
@@ -389,7 +456,8 @@ public static class LightmapReady
             objs.Append($"{Tag} copy {t} {CopyName(t)}").Append(crlf);
         foreach (var p in patch.Values.OrderBy(p => p.Geometry, StringComparer.OrdinalIgnoreCase))
             objs.Append($"{Tag} geometry {p.Geometry} {p.Copy}").Append(crlf);
-        objs.Append(crlf);
+        foreach (var l in keptManifest) objs.Append(l).Append(crlf);
+        var body = new StringBuilder();
 
         foreach (var t in order)
         {
@@ -399,7 +467,8 @@ public static class LightmapReady
             foreach (var c in Children(d))
                 if ((lod || c.AtOrigin) && need.TryGetValue(c.Name, out var cn) && cn) copyChild.Add(c.LineIndex);
 
-            objs.Append($"ObjectTemplate.create {d.Type} {CopyName(t)}").Append(crlf);
+            body.Append($"ObjectTemplate.create {d.Type} {CopyName(t)}").Append(crlf);
+            var written = new List<string>();
             for (int i = 0; i < d.Lines.Count; i++)
             {
                 string line = d.Lines[i];
@@ -430,10 +499,28 @@ public static class LightmapReady
                         skipped.Add($"{t}: copied without its sound - {snd} was not found");
                     }
                 }
-                objs.Append(line).Append(crlf);
+                written.Add(line);
             }
-            objs.Append(crlf);
+            foreach (var l in SplitBody(CopyName(t), written)) body.Append(l).Append(crlf);
+            body.Append(crlf);
         }
+
+        foreach (var d in keptObjs)
+        {
+            body.Append($"ObjectTemplate.create {d.Type} {d.Name}").Append(crlf);
+            foreach (var l in SplitBody(d.Name, d.Lines)) body.Append(l).Append(crlf);
+            body.Append(crlf);
+        }
+
+        // The pieces' own templates, and the split lines of the manifest - only for splits something still draws.
+        var pieceDefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (owner, g) in splitOwners)
+        {
+            if (!pieceDefs.Add(g)) continue;
+            objs.Append($"{Tag} split {g} {splits[g].ToString(CultureInfo.InvariantCulture)}").Append(crlf);
+            AppendPieceTemplates(body, owner, g, splits[g]);
+        }
+        objs.Append(crlf).Append(body);
 
         var geo = new StringBuilder();
         foreach (var p in patch.Values.OrderBy(p => p.Geometry, StringComparer.OrdinalIgnoreCase))
@@ -448,19 +535,134 @@ public static class LightmapReady
             geo.Append(crlf);
         }
 
+        foreach (var d in keptGeos)
+        {
+            geo.Append($"GeometryTemplate.create {(d.Type.Length > 0 ? d.Type : "StandardMesh")} {d.Name}").Append(crlf);
+            foreach (var l in d.Lines) geo.Append(l).Append(crlf);
+            geo.Append(crlf);
+        }
+
+        foreach (var g in pieceDefs) AppendPieceGeometries(geo, g, splits[g], levelName, baseSub);
+
         var enc = Encoding.Latin1;
         var files = new List<(string, byte[])>();
         foreach (var p in patch.Values)
         {
             files.Add(($"StandardMesh/{p.Copy}.sm", p.Sm));
-            files.Add(($"StandardMesh/{p.Copy}.rs", enc.GetBytes(p.Rs.Replace("\r\n", "\n").Replace("\n", crlf))));
+            var rsBytes = enc.GetBytes(p.Rs.Replace("\r\n", "\n").Replace("\n", crlf));
+            files.Add(($"StandardMesh/{p.Copy}.rs", rsBytes));
+            // A split mesh's pieces keep their cut meshes (the cut does not depend on the copy's unwrap) but take the
+            // copy's shader, so a change of recipe reaches them too.
+            if (pieceDefs.Contains(p.Copy))
+                for (int k = 0; k < splits[p.Copy]; k++) files.Add(($"StandardMesh/{Mesh.MeshSplitter.PieceMesh(p.Copy, k)}.rs", rsBytes));
         }
         // Geometries first, as the level's own object folders do (al_vietnas: "run geometries / run objects").
         files.Add(($"Objects/{Folder}/{Folder}.con", enc.GetBytes($"run Geometries{crlf}run Objects{crlf}")));
         files.Add(($"Objects/{Folder}/Geometries.con", enc.GetBytes(geo.ToString())));
         files.Add(($"Objects/{Folder}/Objects.con", enc.GetBytes(objs.ToString())));
         files.AddRange(extraFiles);
+        foreach (var kv in keptPlaced) placed.TryAdd(kv.Key, kv.Value);
         return new Output(files, placed, skipped);
+    }
+
+    /// <summary>The split geometry <paramref name="geometry"/> stands for - itself, or the split's piece 0 - or null.</summary>
+    private static string? SplitOf(string geometry, IReadOnlyDictionary<string, int> splits)
+    {
+        foreach (var g in splits.Keys)
+            if (geometry.Equals(g, StringComparison.OrdinalIgnoreCase)
+                || geometry.Equals(Mesh.MeshSplitter.PieceMesh(g, 0), StringComparison.OrdinalIgnoreCase)) return g;
+        return null;
+    }
+
+    /// <summary>
+    /// One template's body with a split geometry drawn as its pieces: the geometry line points at piece 0 and the
+    /// other pieces are added as children at the origin, unless the body has them already (a second run). A body
+    /// using no split geometry comes back unchanged, with <paramref name="geometry"/> null.
+    /// </summary>
+    private static List<string> SplitTemplateBody(string owner, IEnumerable<string> body, IReadOnlyDictionary<string, int> splits,
+                                                  out string? geometry)
+    {
+        geometry = null;
+        var lines = body.ToList();
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var (cmd, arg) = TemplateScripts.Command(lines[i]);
+            if (!cmd.Equals("geometry", StringComparison.OrdinalIgnoreCase) || SplitOf(TemplateScripts.FirstToken(arg), splits) is not { } g) continue;
+            string prefix = lines[i][..lines[i].IndexOf('.')];
+            lines[i] = $"{prefix}.geometry {Mesh.MeshSplitter.PieceMesh(g, 0)}";
+            string first = Mesh.MeshSplitter.PieceTemplate(owner, 1);
+            bool has = lines.Any(l => TemplateScripts.Command(l) is var c && c.Cmd.Equals("addTemplate", StringComparison.OrdinalIgnoreCase)
+                                      && TemplateScripts.FirstToken(c.Arg).Equals(first, StringComparison.OrdinalIgnoreCase));
+            if (!has)
+                for (int k = 1; k < splits[g]; k++)
+                {
+                    lines.Add($"{prefix}.addTemplate {Mesh.MeshSplitter.PieceTemplate(owner, k)}");
+                    lines.Add($"{prefix}.setPosition 0/0/0");
+                }
+            geometry = g;
+            break;
+        }
+        return lines;
+    }
+
+    /// <summary>The child templates of a split's pieces 1..n-1: drawn only, no collision (piece 0 carries all of it).</summary>
+    private static void AppendPieceTemplates(StringBuilder sb, string owner, string geometry, int pieces)
+    {
+        for (int k = 1; k < pieces; k++)
+            sb.Append($"ObjectTemplate.create SimpleObject {Mesh.MeshSplitter.PieceTemplate(owner, k)}\r\n")
+              .Append($"ObjectTemplate.geometry {Mesh.MeshSplitter.PieceMesh(geometry, k)}\r\n")
+              .Append("ObjectTemplate.HasCollisionPhysics 0\r\n\r\n");
+    }
+
+    private static void AppendPieceGeometries(StringBuilder sb, string geometry, int pieces, string levelName, string baseSub)
+    {
+        for (int k = 0; k < pieces; k++)
+        {
+            string pm = Mesh.MeshSplitter.PieceMesh(geometry, k);
+            sb.Append($"GeometryTemplate.create StandardMesh {pm}\r\n")
+              .Append($"GeometryTemplate.file ../{baseSub}/levels/{levelName}/StandardMesh/{pm}\r\n\r\n");
+        }
+    }
+
+    /// <summary>
+    /// Record a NEW split in the copies' scripts as they stand: the manifest line (so every later run keeps it - see
+    /// <see cref="Emit"/>), every template drawing <paramref name="geometry"/> pointed at its pieces, and the pieces'
+    /// templates and geometries. The pieces' mesh files (<c>StandardMesh/&lt;PieceMesh&gt;.sm/.rs</c>) are the caller's
+    /// to write. Returns the two scripts unchanged, with <paramref name="owners"/> 0, when nothing draws the geometry.
+    /// </summary>
+    public static (string Objects, string Geometries) ApplySplit(string objectsCon, string geometriesCon, string geometry, int pieces,
+                                                                  string levelName, string baseSub, out int owners)
+    {
+        var splits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [geometry] = pieces };
+        var lines = objectsCon.Replace("\r\n", "\n").Split('\n').ToList();
+        var outLines = new List<string>();
+        var found = new List<string>();
+        int lastTag = -1;
+        for (int i = 0; i < lines.Count;)
+        {
+            var (cmd, arg) = TemplateScripts.Command(lines[i]);
+            if (lines[i].TrimStart().StartsWith(Tag, StringComparison.OrdinalIgnoreCase)) lastTag = outLines.Count;
+            if (!cmd.Equals("create", StringComparison.OrdinalIgnoreCase) || !lines[i].TrimStart().StartsWith("ObjectTemplate.", StringComparison.OrdinalIgnoreCase))
+            { outLines.Add(lines[i]); i++; continue; }
+            var parts = arg.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            string owner = parts.Length >= 2 ? parts[1] : "";
+            outLines.Add(lines[i]); i++;
+            var body = new List<string>();
+            while (i < lines.Count && lines[i].Trim().Length > 0 && !(TemplateScripts.Command(lines[i]).Cmd.Equals("create", StringComparison.OrdinalIgnoreCase)))
+                body.Add(lines[i++]);
+            var res = SplitTemplateBody(owner, body, splits, out var g);
+            if (g is not null) found.Add(owner);
+            outLines.AddRange(res);
+        }
+        owners = found.Count;
+        if (owners == 0) return (objectsCon, geometriesCon);
+        outLines.Insert(lastTag + 1, $"{Tag} split {geometry} {pieces.ToString(CultureInfo.InvariantCulture)}");
+        var text = string.Join("\r\n", outLines).TrimEnd() + "\r\n\r\n";
+        var sb = new StringBuilder(text);
+        foreach (var o in found) AppendPieceTemplates(sb, o, geometry, pieces);
+        var geo = new StringBuilder(geometriesCon.Replace("\r\n", "\n").Replace("\n", "\r\n").TrimEnd()).Append("\r\n\r\n");
+        AppendPieceGeometries(geo, geometry, pieces, levelName, baseSub);
+        return (sb.ToString(), geo.ToString());
     }
 
     /// <summary>Make sure the level's <c>Objects/Objects.con</c> runs the copies. Idempotent.</summary>

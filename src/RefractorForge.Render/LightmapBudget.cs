@@ -45,7 +45,18 @@ public static class LightmapBudget
 
     /// <summary>What to do with each map so that the 24-bit ones total at most <paramref name="budgetBytes"/> of
     /// file (three bytes a texel).</summary>
-    public static Choice[] Fit(IReadOnlyList<Texture2D> maps, long budgetBytes)
+    public static Choice[] Fit(IReadOnlyList<Texture2D> maps, long budgetBytes) => Fit(maps, budgetBytes, 3.0);
+
+    /// <summary>What a DXT1 colour map counts against the budget, per texel: the SAME as a 24-bit map, until measured.
+    /// The game reads a DXT1 .dds lightmap (rf_lmdds, 2026-11-30), but al_vietnas baked as DXT1 at full size - counted
+    /// as an eighth, 367 MB - ran the client past 2 GB on load and crashed exactly as 500 MB of 24-bit maps had: the
+    /// game evidently unpacks a lightmap into its own uncompressed format. DXT1 still makes the FILES about 4.5 times
+    /// smaller; it does not make room in the game's memory.</summary>
+    public const double Dxt1CostPerTexel = 3.0;
+
+    /// <summary>As <see cref="Fit(IReadOnlyList{Texture2D}, long)"/>, with each texel costing <paramref name="bytesPerTexel"/>
+    /// of the budget (3 for a 24-bit file, <see cref="Dxt1CostPerTexel"/> for DXT1).</summary>
+    public static Choice[] Fit(IReadOnlyList<Texture2D> maps, long budgetBytes, double bytesPerTexel)
     {
         var res = new Choice[maps.Count];
         var side = new int[maps.Count];
@@ -55,7 +66,7 @@ public static class LightmapBudget
             bool colour = HasColour(maps[i]);
             res[i] = new Choice(colour, 0);
             side[i] = Math.Max(maps[i].Width, maps[i].Height);
-            if (colour) total += (long)maps[i].Width * maps[i].Height * 3;
+            if (colour) total += (long)(maps[i].Width * (long)maps[i].Height * bytesPerTexel);
         }
         // Halve the largest, one at a time. Ties go to the earlier map, so the same bake gives the same files.
         var order = Enumerable.Range(0, maps.Count).Where(i => res[i].Colour).ToList();
@@ -66,7 +77,7 @@ public static class LightmapBudget
                 if (side[i] / 2 >= MinSide && (pick < 0 || side[i] > side[pick])) pick = i;
             if (pick < 0) break;                                   // everything is at the floor: nothing more to give
             int h = res[pick].Halvings;
-            long now = ((long)maps[pick].Width >> h) * (maps[pick].Height >> h) * 3;
+            long now = (long)(((long)maps[pick].Width >> h) * (maps[pick].Height >> h) * bytesPerTexel);
             total -= now - now / 4;
             side[pick] /= 2;
             res[pick] = new Choice(true, h + 1);

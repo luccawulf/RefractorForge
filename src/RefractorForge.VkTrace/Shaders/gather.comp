@@ -1,0 +1,385 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// The traced lightmap bake's light gathering on Vulkan hardware ray queries: Render/LightTracer.cs (Gather,
+// SunVisibility) and Render/LampLight.cs (Display, Visibility, Clear) line for line - the same seeds, the same
+// directions, the same lamp model - over the same triangles, albedo and cut-out masks the CPU bake traces
+// (RayScene, packed by LiveTraceScene). Only the traversal is the hardware's. One invocation is one sample point;
+// the CPU keeps everything around it (rasterising the unwrap, filling and denoising the soft light, the solve).
+//
+// Compile:  glslangValidator -V --target-env vulkan1.2 gather.comp -o gather.spv   (tools/compile-vktrace.ps1)
+
+layout(local_size_x = 64) in;
+const int GROUP = 64;
+shared vec3 sSky[GROUP];
+shared vec3 sInd[GROUP];
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT uScene;
+layout(std430, set = 0, binding = 1) readonly buffer TrisBuf { vec4 tris[];     };   // a, e1, e2, (albedo, cut) per triangle
+layout(std430, set = 0, binding = 2) readonly buffer MapBuf  { int  triMap[];   };   // acceleration-structure order -> triangle
+layout(std430, set = 0, binding = 3) readonly buffer CutBuf  { vec4 cuts[];     };
+layout(std430, set = 0, binding = 4) readonly buffer MaskBuf { uint maskBits[]; };
+
+struct SampleIn  { vec4 p; vec4 n; uvec4 m; };          // point (already off the surface), normal, (seed, soft, -, -)
+struct SampleOut { vec4 a; vec4 b; vec4 c; };           // (sun, sky rgb), (indirect rgb, -), (lamps linear rgb, -)
+layout(std430, set = 0, binding = 5) readonly  buffer InBuf   { SampleIn  samplesIn[];  };
+layout(std430, set = 0, binding = 6) writeonly buffer OutBuf  { SampleOut samplesOut[]; };
+layout(std430, set = 0, binding = 7) readonly  buffer LampBuf { vec4 lampData[];        };   // four vec4 a lamp
+layout(std430, set = 0, binding = 9) readonly  buffer SoftBuf { int  softIdx[];         };   // the points that trace the hemisphere
+
+layout(std140, set = 0, binding = 8) uniform Params
+{
+    vec4  uToSun;       // xyz, tan(half the sun's angle) - 0 for a point sun
+    vec4  uSunIrr;
+    vec4  uZenith;
+    vec4  uHorizon;
+    vec4  uGroundRad;
+    vec4  uMisc;        // exposure, gamma, bounce gain, lamp bounce (LightRig.LampBounce)
+    ivec4 uCounts;      // opaque triangles, lamps, first sample of this slice, samples in this call
+    ivec4 uBudget;      // sun rays, hemisphere rays (soft samples only), bounces, shadow rays per lamp (0 = no lamps)
+    ivec4 uMode;        // 0: one invocation a point, sun + its lamps; 1: one WORKGROUP a soft point, one invocation a
+                        // hemisphere direction - so the few points that cast 64 paths do not hold up the many that cast 2
+};
+
+const float PI_F = 3.14159265358979;
+const float TAU_F = 6.28318530717959;
+const float FIXTURE = 0.35;           // NightBake.FixtureRadius
+const float FAR = 3.0e38;             // float.MaxValue: "no limit" as RayScene takes it
+
+uint mixs(uint a, uint b)
+{
+    uint x = a ^ (b + 0x9E3779B9u + (a << 6u) + (a >> 2u));
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float hash01(uint x)
+{
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return float(x & 0xFFFFFFu) / 16777216.0;
+}
+
+void basis(vec3 n, out vec3 u, out vec3 v)
+{
+    vec3 pick = abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    u = normalize(cross(n, pick));
+    v = cross(n, u);
+}
+
+bool cutSolid(int c, float u, float v)
+{
+    vec4 c0 = cuts[c * 2], c1 = cuts[c * 2 + 1];
+    float uvx = c0.x * (1.0 - u - v) + c0.z * u + c1.x * v;
+    float uvy = c0.y * (1.0 - u - v) + c0.w * u + c1.y * v;
+    int first = int(c1.z), wh = int(c1.w);
+    int w = wh >> 8, h = wh & 255;
+    float fu = uvx - floor(uvx), fv = uvy - floor(uvy);
+    int x = min(w - 1, int(fu * float(w))), y = min(h - 1, int(fv * float(h)));
+    int b = y * w + x;
+    return ((maskBits[first + (b >> 5)] >> uint(b & 31)) & 1u) != 0u;
+}
+
+// Geometry 0 holds the opaque triangles, geometry 1 the cut-out ones; triMap gives the triangle. With no opaque
+// triangles at all the cut-out set is geometry 0 and starts at 0, which the same expression also gives.
+int triangleOf(int geometry, int primitive)
+{
+    return triMap[(geometry == 0 ? 0 : uCounts.x) + primitive];
+}
+
+#define WALK(rq)                                                                                                    \
+    while (rayQueryProceedEXT(rq))                                                                                  \
+    {                                                                                                               \
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)               \
+        {                                                                                                           \
+            int ct = triangleOf(rayQueryGetIntersectionGeometryIndexEXT(rq, false),                                 \
+                                rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));                               \
+            float cut = tris[ct * 4 + 3].w;                                                                         \
+            vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, false);                                            \
+            if (cut < 0.0 || cutSolid(int(cut), bc.x, bc.y)) rayQueryConfirmIntersectionEXT(rq);                    \
+        }                                                                                                           \
+    }
+
+// RayScene.Occluded: the ray starts `skip` along, and a hit counts past 1e-4 of that and up to maxDist.
+bool occluded(vec3 origin, vec3 dir, float maxDist, float skip)
+{
+    origin += dir * skip;
+    maxDist -= skip;
+    if (maxDist <= 0.0) return false;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uScene, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, origin, 1.0e-4, dir, maxDist);
+    WALK(rq)
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// RayScene.Trace: the nearest surface, its normal turned to face the ray, and its albedo.
+bool trace(vec3 origin, vec3 dir, float maxDist, float skip, out vec3 point, out vec3 normal, out vec3 alb)
+{
+    point = vec3(0.0); normal = vec3(0.0); alb = vec3(0.0);
+    origin += dir * skip;
+    maxDist -= skip;
+    if (maxDist <= 0.0) return false;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uScene, gl_RayFlagsNoneEXT, 0xFF, origin, 1.0e-4, dir, maxDist);
+    WALK(rq)
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+    int t = triangleOf(rayQueryGetIntersectionGeometryIndexEXT(rq, true), rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    float best = rayQueryGetIntersectionTEXT(rq, true);
+    vec3 nrm = cross(tris[t * 4 + 1].xyz, tris[t * 4 + 2].xyz);
+    float len = length(nrm);
+    nrm = len > 1e-12 ? nrm / len : vec3(0.0, 1.0, 0.0);
+    if (dot(nrm, dir) >= 0.0) nrm = -nrm;               // RayScene: back = dot < 0; otherwise flipped to face the ray
+    point = origin + dir * best; normal = nrm;
+    alb = tris[t * 4 + 3].xyz;
+    return true;
+}
+
+// DaylightModel.Environment: the sky above the horizon, the open ground below it.
+vec3 environment(vec3 d)
+{
+    return d.y > 0.0 ? mix(uHorizon.xyz, uZenith.xyz, pow(clamp(d.y, 0.0, 1.0), 0.6)) : uGroundRad.xyz;
+}
+
+// DaylightModel.FromDisplay.
+vec3 fromDisplay(vec3 d)
+{
+    if (uMisc.x <= 1e-9) return vec3(0.0);
+    return pow(max(d, vec3(0.0)), vec3(uMisc.y)) / uMisc.x;
+}
+
+// LightTracer.SunDiscDirection.
+vec3 sunDisc(float e1, float e2)
+{
+    if (uToSun.w <= 0.0) return uToSun.xyz;
+    vec3 u, v;
+    basis(uToSun.xyz, u, v);
+    float r = uToSun.w * sqrt(e1), a = e2 * TAU_F;
+    return normalize(uToSun.xyz + u * (cos(a) * r) + v * (sin(a) * r));
+}
+
+// LightTracer.SunVisibility.
+float sunVisibility(vec3 p, int samples, uint seed)
+{
+    samples = max(1, samples);
+    if (uToSun.w <= 0.0) return occluded(p, uToSun.xyz, FAR, 0.02) ? 0.0 : 1.0;
+    if (samples == 1) return occluded(p, sunDisc(hash01(seed), hash01(mixs(seed, 17u))), FAR, 0.02) ? 0.0 : 1.0;
+    vec3 u, v;
+    basis(uToSun.xyz, u, v);
+    float rot = hash01(seed) * TAU_F;
+    int seen = 0;
+    for (int k = 0; k < samples; k++)
+    {
+        float r = uToSun.w * sqrt((float(k) + 0.5) / float(samples));
+        float a = float(k) * 2.399963 + rot;
+        vec3 dir = normalize(uToSun.xyz + u * (cos(a) * r) + v * (sin(a) * r));
+        if (!occluded(p, dir, FAR, 0.02)) seen++;
+    }
+    return float(seen) / float(samples);
+}
+
+// ---- lamps: PointLight.Attenuation / Cone and LampLight -----------------------------------------------------------
+
+vec4 LA(int i) { return lampData[i * 4]; }       // position, radius
+vec4 LB(int i) { return lampData[i * 4 + 1]; }   // colour, intensity
+vec4 LC(int i) { return lampData[i * 4 + 2]; }   // spot direction, cos(outer) or -2
+vec4 LD(int i) { return lampData[i * 4 + 3]; }   // cos(inner), falloff, source size, flags (1 shadows, 2 ground, 4 objects)
+
+float attenuation(int i, vec3 q)
+{
+    vec4 a4 = LA(i);
+    vec3 dv = q - a4.xyz;
+    float d2 = dot(dv, dv), r2 = a4.w * a4.w;
+    if (d2 >= r2) return 0.0;
+    float dist = sqrt(d2), t = dist / a4.w;
+    float window = 1.0 - t * t; window *= window;
+    float a = LB(i).w * pow(1.0 - t, LD(i).y) * window;
+    float co = LC(i).w, ci = LD(i).x;
+    if (co > -1.5)
+    {
+        if (dist < 1e-4) return a;
+        float cosA = dot(dv, LC(i).xyz) / dist;
+        if (cosA <= co) return 0.0;
+        if (!(cosA >= ci || ci <= co))
+        {
+            float k = (cosA - co) / (ci - co);
+            a *= k * k * (3.0 - 2.0 * k);
+        }
+    }
+    return a;
+}
+
+bool lampClear(vec3 q, vec3 n, vec3 lightPos)
+{
+    vec3 o = q + n * 0.03;
+    vec3 d = lightPos - o;
+    float len = length(d);
+    if (len < 1e-4) return true;
+    float reach = len - max(0.05, FIXTURE);
+    if (reach <= 0.0) return true;
+    return !occluded(o, d / len, reach, 0.01);
+}
+
+// LampLight.Visibility.
+float lampVisibility(vec3 q, vec3 n, int i, int samples, uint seed)
+{
+    if ((int(LD(i).w) & 1) == 0) return 1.0;
+    vec3 lp = LA(i).xyz;
+    samples = max(1, samples);
+    float size = max(0.0, LD(i).z);
+    vec3 toL = lp - q;
+    float dist = length(toL);
+    if (dist < 1e-4) return 1.0;
+    if (size <= 0.001) return lampClear(q, n, lp) ? 1.0 : 0.0;
+    vec3 dir = toL / dist;
+    vec3 u = normalize(cross(dir, abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 v = cross(dir, u);
+    float rot = hash01(seed) * TAU_F;
+    if (samples == 1)
+    {
+        float r1 = size * sqrt(hash01(mixs(seed, 31u)));
+        return lampClear(q, n, lp + u * (cos(rot) * r1) + v * (sin(rot) * r1)) ? 1.0 : 0.0;
+    }
+    int seen = 0;
+    for (int k = 0; k < samples; k++)
+    {
+        float r = size * sqrt((float(k) + 0.5) / float(samples));
+        float a = float(k) * 2.399963 + rot;
+        if (lampClear(q, n, lp + u * (cos(a) * r) + v * (sin(a) * r))) seen++;
+    }
+    return float(seen) / float(samples);
+}
+
+// LampLight.Display: every lamp on the screen's scale. objectsOnly = the bake's direct light (ground: false);
+// otherwise every enabled lamp, as light about to bounce wants (ground: null).
+vec3 lamps(vec3 q, vec3 n, int samples, bool objectsOnly, uint seed)
+{
+    vec3 sum = vec3(0.0);
+    const float wrap = 0.15;
+    for (int i = 0; i < uCounts.y; i++)
+    {
+        if (objectsOnly && (int(LD(i).w) & 4) == 0) continue;
+        float a = attenuation(i, q);
+        if (a <= 0.0) continue;
+        vec3 toL = LA(i).xyz - q;
+        float len = length(toL);
+        float raw = len > 1e-4 ? dot(n, toL / len) : 1.0;
+        if (raw <= 0.0) continue;
+        float vis = lampVisibility(q, n, i, samples, seed);
+        if (vis <= 0.0) continue;
+        sum += LB(i).xyz * (a * (raw * (1.0 - wrap) + wrap) * vis);
+    }
+    return sum;
+}
+
+// ---- LightTracer.Gather -------------------------------------------------------------------------------------------
+
+// One hemisphere path of LightTracer.Gather: direction k of count, with what it brings back.
+void hemiPath(vec3 p, vec3 n, vec3 u, vec3 v, float rot, int k, int count, uint seed, inout vec3 sky, inout vec3 indirect)
+{
+    float bounceGain = max(uMisc.z, 0.0);
+    float r2 = (float(k) + 0.5) / float(count);
+    float r = sqrt(r2);
+    float a = float(k) * 2.399963 + rot;
+    vec3 dir = normalize(u * (cos(a) * r) + v * (sin(a) * r) + n * sqrt(max(0.0, 1.0 - r2)));
+
+    vec3 hp, hn, halb;
+    if (!trace(p, dir, FAR, 0.02, hp, hn, halb)) { sky += environment(dir); return; }
+
+    vec3 throughput = vec3(1.0), radiance = vec3(0.0);
+    uint pathSeed = mixs(seed, uint(k));
+    for (int depth = 0; depth < uBudget.z; depth++)
+    {
+        throughput *= halb * bounceGain;
+        if (throughput.x + throughput.y + throughput.z < 1e-4) break;
+
+        float ndl = dot(hn, uToSun.xyz);
+        if (ndl > 0.0)
+        {
+            vec3 toSun = sunDisc(hash01(mixs(pathSeed, uint(depth * 2 + 1))), hash01(mixs(pathSeed, uint(depth * 2 + 2))));
+            if (!occluded(hp, toSun, FAR, 0.02)) radiance += throughput * uSunIrr.xyz * (ndl / PI_F);
+        }
+        if (uCounts.y > 0)
+        {
+            vec3 lamp = lamps(hp, hn, 1, false, mixs(pathSeed, uint(depth * 2 + 201)));
+            if (lamp.x + lamp.y + lamp.z > 0.0) radiance += throughput * fromDisplay(lamp) * (uMisc.w / PI_F);
+        }
+
+        vec3 hu, hv;
+        basis(hn, hu, hv);
+        float e1 = hash01(mixs(pathSeed, uint(depth * 2 + 101))), e2 = hash01(mixs(pathSeed, uint(depth * 2 + 102)));
+        float hr = sqrt(e1), ha = e2 * TAU_F;
+        vec3 next = normalize(hu * (cos(ha) * hr) + hv * (sin(ha) * hr) + hn * sqrt(max(0.0, 1.0 - e1)));
+        vec3 np, nn, nalb;
+        if (!trace(hp, next, FAR, 0.02, np, nn, nalb)) { radiance += throughput * environment(next); break; }
+        hp = np; hn = nn; halb = nalb;
+    }
+    indirect += radiance;
+}
+
+void main()
+{
+    if (uMode.x == 0)
+    {
+        // Every point: the sun and its own lamps. The hemisphere is left at zero here; mode 1 fills it in.
+        if (int(gl_GlobalInvocationID.x) >= uCounts.w) return;
+        int idx = uCounts.z + int(gl_GlobalInvocationID.x);
+        SampleIn s = samplesIn[idx];
+        vec3 p = s.p.xyz, n = s.n.xyz;
+        uint seed = s.m.x;
+        float sun = 1.0;
+        vec3 lampOut = vec3(0.0);
+        if (dot(n, n) >= 1e-12)
+        {
+            n = normalize(n);
+            sun = uBudget.x > 0 && dot(n, uToSun.xyz) > 0.0 ? sunVisibility(p, uBudget.x, seed) : 0.0;
+            // The bake's direct lamp light, on the objects' lamps, as linear light (ObjectLightmapBaker.BakePhysical),
+            // with the raw normal, as the CPU passes it.
+            if (uBudget.w > 0 && uCounts.y > 0) lampOut = fromDisplay(lamps(p, s.n.xyz, uBudget.w, true, seed));
+        }
+        samplesOut[idx].a = vec4(sun, 0.0, 0.0, 0.0);
+        samplesOut[idx].b = vec4(0.0);
+        samplesOut[idx].c = vec4(lampOut, 0.0);
+        return;
+    }
+
+    // Mode 1: a soft point's hemisphere directions spread over `per` invocations (per = min(directions, GROUP)), and
+    // GROUP / per points to a workgroup - so 16 directions (Draft) fill a group with four points, not one and 48 idle.
+    int count = max(0, uBudget.y);
+    int per = clamp(count, 1, GROUP);
+    int ppg = max(1, GROUP / per);
+    int lid = int(gl_LocalInvocationID.x);
+    int slot = lid / per, lane = lid - slot * per;
+    int item = int(gl_WorkGroupID.x) * ppg + slot;          // the soft point's place in this slice
+    bool live = slot < ppg && item < uCounts.w && count > 0;
+    int idx = live ? softIdx[uCounts.z + item] : 0;
+    vec3 sky = vec3(0.0), indirect = vec3(0.0);
+    vec3 n0 = vec3(0.0);
+    if (live)
+    {
+        SampleIn s = samplesIn[idx];
+        vec3 p = s.p.xyz;
+        n0 = s.n.xyz;
+        if (dot(n0, n0) >= 1e-12)
+        {
+            vec3 n = normalize(n0);
+            vec3 u, v;
+            basis(n, u, v);
+            uint seed = s.m.x;
+            float rot = hash01(seed ^ 0x9E3779B9u) * TAU_F;
+            for (int k = lane; k < count; k += per) hemiPath(p, n, u, v, rot, k, count, seed, sky, indirect);
+        }
+    }
+    sSky[lid] = sky; sInd[lid] = indirect;
+    barrier();
+    if (live && lane == 0 && dot(n0, n0) >= 1e-12)
+    {
+        vec3 ts = vec3(0.0), ti = vec3(0.0);
+        for (int q = 0; q < per; q++) { ts += sSky[lid + q]; ti += sInd[lid + q]; }
+        float scale = PI_F / float(count);
+        samplesOut[idx].a.yzw = ts * scale;
+        samplesOut[idx].b = vec4(ti * scale, 0.0);
+    }
+}

@@ -306,6 +306,49 @@ public class LightmapReadyTests
         Assert.Equal("Hut_lm_m1", LightmapReady.GeometryCopyName(ts2, "Hut_m1", manifest));
     }
 
+    /// <summary>al_vietnas, 2026-11-29: a second run could not read 19 originals again (DC street lamps, walls, crates)
+    /// and wrote the copies' scripts without them, while the map still placed the copies - so the game left those
+    /// objects out. A copy a run cannot make again is now carried over exactly as it was.</summary>
+    [Fact]
+    public void A_copy_whose_original_can_no_longer_be_read_is_kept_not_dropped()
+    {
+        const string lamp = "ObjectTemplate.create SimpleObject DC_streetlamp2_m1\r\nObjectTemplate.geometry DC_streetlamp2_m1\r\nObjectTemplate.hasCollisionPhysics 1\r\n";
+        const string lampGeo = "GeometryTemplate.create StandardMesh DC_streetlamp2_m1\r\nGeometryTemplate.file ../standardMesh/DC_streetlamp2_m1\r\nGeometryTemplate.setLodDistance 1 10\r\n";
+        const string crate = "ObjectTemplate.create SimpleObject crate\r\nObjectTemplate.geometry crate_m1\r\n";
+        var ts = TemplateScripts.Parse(new[] { ("g.con", lampGeo), ("o.con", lamp), ("c.con", crate) });
+        var first = LightmapReady.Emit(ts, new[] { "DC_streetlamp2_m1" },
+            new Dictionary<string, LightmapReady.PatchedMesh> { ["DC_streetlamp2_m1"] = Patch("DC_streetlamp2_m1", "DC_streetlamp2_lm_m1") }, "L", "BfVietnam");
+        var manifest = LightmapReady.ReadManifest(Text(first, "RF_LightmapReady/Objects.con"));
+
+        // Second run: the lamp's ORIGINAL is gone from what the editor can read; only the copies' own scripts are
+        // there. A crate is made lightmap-ready this time.
+        var ts2 = TemplateScripts.Parse(new[] { ("c.con", crate),
+            ("rfg.con", Text(first, "RF_LightmapReady/Geometries.con")), ("rfo.con", Text(first, "RF_LightmapReady/Objects.con")) });
+        var second = LightmapReady.Emit(ts2, new[] { "crate" }.Concat(manifest.Placed.Keys),
+            new Dictionary<string, LightmapReady.PatchedMesh> { ["crate_m1"] = Patch("crate_m1", "crate_lm_m1") }, "L", "BfVietnam", manifest);
+
+        var objs = Text(second, "RF_LightmapReady/Objects.con");
+        var geos = Text(second, "RF_LightmapReady/Geometries.con");
+        Assert.Contains("ObjectTemplate.create SimpleObject crate_lm", objs);
+        Assert.Contains($"ObjectTemplate.create SimpleObject {manifest.Placed["DC_streetlamp2_m1"]}\r\n", objs);
+        Assert.Contains("ObjectTemplate.geometry DC_streetlamp2_lm_m1", objs);
+        Assert.Contains("ObjectTemplate.hasCollisionPhysics 1", objs);
+        Assert.Contains("GeometryTemplate.create StandardMesh DC_streetlamp2_lm_m1", geos);
+        Assert.Contains("GeometryTemplate.setLodDistance 1 10", geos);
+        // Still recorded as ours, so a third run keeps it too, and the placements keep pointing at it.
+        var m2 = LightmapReady.ReadManifest(objs);
+        Assert.Equal(manifest.Placed["DC_streetlamp2_m1"], m2.Placed["DC_streetlamp2_m1"]);
+        Assert.Equal("DC_streetlamp2_lm_m1", m2.Geometries["DC_streetlamp2_m1"]);
+        Assert.Equal(manifest.Placed["DC_streetlamp2_m1"], second.Placed["DC_streetlamp2_m1"]);
+        Assert.Contains(second.Skipped, s => s.Contains("kept as it was"));
+
+        // And a third run, from the second's scripts alone, gives the same file.
+        var ts3 = TemplateScripts.Parse(new[] { ("c.con", crate), ("rfg.con", geos), ("rfo.con", objs) });
+        var third = LightmapReady.Emit(ts3, new[] { "crate" }.Concat(m2.Placed.Keys),
+            new Dictionary<string, LightmapReady.PatchedMesh> { ["crate_m1"] = Patch("crate_m1", "crate_lm_m1") }, "L", "BfVietnam", m2);
+        Assert.Equal(objs, Text(third, "RF_LightmapReady/Objects.con"));
+    }
+
     [Fact]
     public void A_name_the_mod_already_uses_is_numbered_past()
     {
@@ -472,5 +515,83 @@ public class LightmapReadyTests
             Assert.Contains(lib.ConScripts(), s => s.Source.EndsWith("RF_LightmapReady/Objects.con"));
         }
         finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    // ---- split meshes (MeshSplitter) ------------------------------------------------------------------------------
+
+    private const string Sewer =
+        "ObjectTemplate.create Bundle o_sewers_a_m1\r\nObjectTemplate.geometry o_sewers_A_M1\r\nObjectTemplate.HasCollisionPhysics 1\r\n" +
+        "ObjectTemplate.hasMap 1\r\nObjectTemplate.addTemplate lights_m1\r\nObjectTemplate.setPosition 0/0/0\r\n" +
+        "ObjectTemplate.create SimpleObject lights_m1\r\nObjectTemplate.geometry lights_m1\r\n";
+
+    private static Dictionary<string, LightmapReady.PatchedMesh> SewerPatches() => new()
+    {
+        ["o_sewers_A_M1"] = Patch("o_sewers_A_M1", "o_sewers_A_lm_M1"),
+        ["lights_m1"] = Patch("lights_m1", "lights_lm_m1"),
+    };
+
+    /// <summary>al_vietnas, 2026-11-30: the sewer was cut into 32 pieces, each with its own lightmap. The copies' scripts
+    /// are written whole on every run, so a later "make lightmap-ready" would have put the whole mesh back; the split is
+    /// in the manifest and every run draws it as its pieces again - the same template (collision, the underground map's
+    /// binding) on piece 0, the rest as children at its origin.</summary>
+    [Fact]
+    public void A_split_mesh_stays_split_on_every_later_run()
+    {
+        var ts = TemplateScripts.Parse(new[] { ("o.con", Sewer) });
+        var first = LightmapReady.Emit(ts, new[] { "o_sewers_a_m1" }, SewerPatches(), "al_vietnas", "BfVietnam");
+        var m1 = LightmapReady.ReadManifest(Text(first, "RF_LightmapReady/Objects.con"));
+        var split = m1 with { Splits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["o_sewers_A_lm_M1"] = 3 } };
+
+        var ts2 = TemplateScripts.Parse(new[] { ("o.con", Sewer), ("rfo.con", Text(first, "RF_LightmapReady/Objects.con")),
+                                                ("rfg.con", Text(first, "RF_LightmapReady/Geometries.con")) });
+        var second = LightmapReady.Emit(ts2, new[] { "o_sewers_a_m1" }, SewerPatches(), "al_vietnas", "BfVietnam", split);
+        var objs = Text(second, "RF_LightmapReady/Objects.con");
+        var ts3 = TemplateScripts.Parse(new[] { ("rfo.con", objs), ("rfg.con", Text(second, "RF_LightmapReady/Geometries.con")) });
+
+        var owner = ts3.Object("o_sewers_a_lm_m1")!;
+        Assert.Contains(owner.Lines, l => l == "ObjectTemplate.geometry o_sewers_A_lm_p00_M1");
+        Assert.Contains(owner.Lines, l => l == "ObjectTemplate.addTemplate lights_lm_m1");          // its own child kept
+        Assert.Contains(owner.Lines, l => l == "ObjectTemplate.addTemplate o_sewers_a_lm_p01_m1");
+        Assert.Contains(owner.Lines, l => l == "ObjectTemplate.addTemplate o_sewers_a_lm_p02_m1");
+        Assert.Contains(owner.Lines, l => l == "ObjectTemplate.HasCollisionPhysics 1");
+        Assert.Equal("o_sewers_A_lm_p02_M1", TemplateScripts.FirstToken(TemplateScripts.Command(ts3.Object("o_sewers_a_lm_p02_m1")!.Lines[0]).Arg));
+        Assert.Contains(ts3.Object("o_sewers_a_lm_p01_m1")!.Lines, l => l == "ObjectTemplate.HasCollisionPhysics 0");
+        for (int k = 0; k < 3; k++) Assert.NotNull(ts3.Geometry($"o_sewers_A_lm_p{k:00}_M1"));
+        Assert.Null(ts3.Object("o_sewers_a_lm_p00_m1"));                                             // piece 0 is the owner itself
+        Assert.Equal(3, LightmapReady.ReadManifest(objs).Splits["o_sewers_A_lm_M1"]);
+        // the pieces take the copy's shader
+        Assert.Equal(3, second.Files.Count(f => f.RelPath.StartsWith("StandardMesh/o_sewers_A_lm_p", StringComparison.Ordinal) && f.RelPath.EndsWith(".rs")));
+
+        // A third run over the second's output changes nothing - no children added twice.
+        var ts4 = TemplateScripts.Parse(new[] { ("o.con", Sewer), ("rfo.con", objs), ("rfg.con", Text(second, "RF_LightmapReady/Geometries.con")) });
+        var third = LightmapReady.Emit(ts4, new[] { "o_sewers_a_m1" }, SewerPatches(), "al_vietnas", "BfVietnam", LightmapReady.ReadManifest(objs));
+        Assert.Equal(objs, Text(third, "RF_LightmapReady/Objects.con"));
+        Assert.Equal(Text(second, "RF_LightmapReady/Geometries.con"), Text(third, "RF_LightmapReady/Geometries.con"));
+
+        // A run that cannot read the original any more carries the copy over as it was - still split, pieces and all.
+        var ts5 = TemplateScripts.Parse(new[] { ("rfo.con", objs), ("rfg.con", Text(second, "RF_LightmapReady/Geometries.con")) });
+        var kept = LightmapReady.Emit(ts5, new[] { "o_sewers_a_m1" }, new Dictionary<string, LightmapReady.PatchedMesh>(),
+                                      "al_vietnas", "BfVietnam", LightmapReady.ReadManifest(objs));
+        var keptObjs = Text(kept, "RF_LightmapReady/Objects.con");
+        var ts6 = TemplateScripts.Parse(new[] { ("rfo.con", keptObjs), ("rfg.con", Text(kept, "RF_LightmapReady/Geometries.con")) });
+        Assert.Equal(2, ts6.Object("o_sewers_a_lm_m1")!.Lines.Count(l => l.StartsWith("ObjectTemplate.addTemplate o_sewers_a_lm_p", StringComparison.Ordinal)));
+        Assert.NotNull(ts6.Object("o_sewers_a_lm_p02_m1"));
+        Assert.NotNull(ts6.Geometry("o_sewers_A_lm_p02_M1"));
+        Assert.Equal(3, LightmapReady.ReadManifest(keptObjs).Splits["o_sewers_A_lm_M1"]);
+    }
+
+    /// <summary>Splitting a mesh for the first time (ApplySplit) writes what every later run writes from the manifest.</summary>
+    [Fact]
+    public void Applying_a_split_writes_what_a_later_run_would()
+    {
+        var ts = TemplateScripts.Parse(new[] { ("o.con", Sewer) });
+        var first = LightmapReady.Emit(ts, new[] { "o_sewers_a_m1" }, SewerPatches(), "al_vietnas", "BfVietnam");
+        var (objs, geos) = LightmapReady.ApplySplit(Text(first, "RF_LightmapReady/Objects.con"), Text(first, "RF_LightmapReady/Geometries.con"),
+                                                    "o_sewers_A_lm_M1", 3, "al_vietnas", "BfVietnam", out int owners);
+        Assert.Equal(1, owners);
+        var ts2 = TemplateScripts.Parse(new[] { ("o.con", Sewer), ("rfo.con", objs), ("rfg.con", geos) });
+        var rerun = LightmapReady.Emit(ts2, new[] { "o_sewers_a_m1" }, SewerPatches(), "al_vietnas", "BfVietnam", LightmapReady.ReadManifest(objs));
+        Assert.Equal(objs, Text(rerun, "RF_LightmapReady/Objects.con"));
+        Assert.Equal(geos, Text(rerun, "RF_LightmapReady/Geometries.con"));
     }
 }

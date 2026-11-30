@@ -27,7 +27,7 @@ namespace RefractorForge.VkTrace;
 /// touched (a sustained load on this machine's has ended in a bugcheck), and the Direct3D 12 translation devices are
 /// skipped. Without such a card <see cref="Available"/> is false and <see cref="Status"/> says why.</para>
 /// </summary>
-public sealed unsafe class VulkanTracer : IDisposable
+public sealed unsafe partial class VulkanTracer : IDisposable
 {
     private const int UboBytes = 224 + 4 * 16 * LiveTraceKernel.MaxLamps;
 
@@ -711,7 +711,7 @@ public sealed unsafe class VulkanTracer : IDisposable
         V4(160, p.SkyHorizon, 0f);
         V4(176, p.GroundRadiance, 0f);
         f[48] = p.Exposure; f[49] = p.Gamma; f[50] = p.BounceGain; f[51] = p.WorldSize;
-        i[52] = _hasGround ? 1 : 0; i[53] = samples;
+        i[52] = _hasGround ? 1 : 0; i[53] = samples; i[55] = (int)MathF.Round(Math.Clamp(p.LampBounce, 0f, 1f) * 1000f);
         const int la = 224 / 4, stride = LiveTraceKernel.MaxLamps * 4;
         for (int l = 0; l < lamps; l++)
         {
@@ -808,6 +808,7 @@ public sealed unsafe class VulkanTracer : IDisposable
             DestroyScene();
             Destroy(ref _accum); Destroy(ref _light); Destroy(ref _albedo);
             Destroy(ref _lightOut); Destroy(ref _albedoOut); Destroy(ref _ubo);
+            DestroyGather();
             if (_pipeline.Handle != 0) _vk.DestroyPipeline(_device, _pipeline, null);
             if (_pipeLayout.Handle != 0) _vk.DestroyPipelineLayout(_device, _pipeLayout, null);
             if (_descPool.Handle != 0) _vk.DestroyDescriptorPool(_device, _descPool, null);

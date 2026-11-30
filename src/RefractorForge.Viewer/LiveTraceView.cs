@@ -61,6 +61,7 @@ uniform vec3  uGroundRad;
 uniform float uExposure;
 uniform float uGamma;
 uniform float uBounceGain;
+uniform float uLampBounce;
 uniform int   uBounces;
 uniform float uWorldSize;
 uniform int   uHasGround;
@@ -409,7 +410,7 @@ void main()
                 if (uLampCount > 0)
                 {
                     vec3 lamp = lamps(bp, bn, 0, mixs(ps, uint(depth * 2 + 201)));
-                    if (lamp.x + lamp.y + lamp.z > 0.0) radiance += throughput * fromDisplay(lamp) * (1.0 / PI_F);
+                    if (lamp.x + lamp.y + lamp.z > 0.0) radiance += throughput * fromDisplay(lamp) * (uLampBounce / PI_F);
                 }
                 vec3 hu, hv;
                 basis(bn, hu, hv);
@@ -664,7 +665,7 @@ void main(){
 
         foreach (var n in new[] { "uInvVP", "uCamPos", "uSize", "uRowStart", "uFrame", "uReset", "uRoot", "uTerrainTris", "uToSun",
                                   "uSunIrr", "uSunTanHalf", "uZenith", "uHorizon", "uGroundRad", "uExposure", "uGamma",
-                                  "uBounceGain", "uBounces", "uWorldSize", "uHasGround", "uGround", "uUseRaster", "uGAlb",
+                                  "uBounceGain", "uLampBounce", "uBounces", "uWorldSize", "uHasGround", "uGround", "uUseRaster", "uGAlb",
                                   "uGDist", "uLampCount", "uLampA", "uLampB", "uLampC", "uLampD" })
             _uk[n] = _gl.GetUniformLocation(_kernel, n);
         foreach (var n in new[] { "uMVP", "uModel", "uKind", "uUseTex", "uTex", "uColor", "uAlphaTest", "uAlphaRef", "uCamPos" })
@@ -1059,7 +1060,7 @@ void main(){
         Set3(_uk, "uToSun", p.ToSun); Set3(_uk, "uSunIrr", p.SunIrradiance); Set(_uk, "uSunTanHalf", p.SunTanHalf);
         Set3(_uk, "uZenith", p.SkyZenith); Set3(_uk, "uHorizon", p.SkyHorizon); Set3(_uk, "uGroundRad", p.GroundRadiance);
         Set(_uk, "uExposure", p.Exposure); Set(_uk, "uGamma", p.Gamma);
-        Set(_uk, "uBounceGain", p.BounceGain); Set(_uk, "uBounces", p.Bounces);
+        Set(_uk, "uBounceGain", p.BounceGain); Set(_uk, "uLampBounce", p.LampBounce); Set(_uk, "uBounces", p.Bounces);
         Set(_uk, "uWorldSize", p.WorldSize); Set(_uk, "uHasGround", _hasGround ? 1 : 0);
         Set(_uk, "uUseRaster", useRaster ? 1 : 0);
         int nl = Math.Min(p.Lamps.Length, LiveTraceKernel.MaxLamps);

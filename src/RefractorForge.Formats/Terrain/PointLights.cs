@@ -86,6 +86,10 @@ public sealed class PointLight
     /// <summary>Whether this light is baked into the per-object lightmaps (its light on walls and props).</summary>
     public bool OnObjects { get; set; } = true;
 
+    /// <summary>A BfVietnam tunnel light: it stands below the terrain and its height is set as a depth below the
+    /// surface. It lights the tunnel's objects, never the terrain above it (which it would only reach from below).</summary>
+    public bool Underground { get; set; }
+
     public bool IsSpot => Kind == 1;
 
     public PointLight Clone() => (PointLight)MemberwiseClone();
@@ -263,6 +267,18 @@ public sealed class LightRig
     /// <summary>How far down the sun and ambient are pulled in the editor's night preview. 0 = daylight,
     /// 1 = the sun contributes nothing and only placed lights remain.</summary>
     public float NightAmount { get; set; }
+
+    /// <summary>How much of the placed lamps' light bounces off what it lands on, 0..1, in the traced bake and the
+    /// traced view. 1 is physical - in an enclosed space (a sewer) the walls pass a lamp's light on and the room ends
+    /// up about 60% brighter than the lamp alone lights it. 0 keeps only the lamps' direct light, which is what the
+    /// editor's lamp preview shows. The sun's and the sky's bounce are not affected.</summary>
+    public float LampBounce { get; set; } = 1f;
+
+    /// <summary>How much lightmap colour the traced bake may give this level, in MB of 24-bit-file equivalent: a 24-bit
+    /// map counts 3 bytes a texel, a DXT1 one (BfVietnam) an eighth of that - what each costs the 32-bit game in memory.
+    /// Past it the largest maps are halved. Per level, because how much a level can carry depends on everything else it
+    /// loads: al_vietnas failed at 500 MB of 24-bit maps and loaded at 400.</summary>
+    public float LightmapBudgetMB { get; set; } = 400f;
 
     /// <summary>Colour the remaining ambient takes at full night — moonlight is blue, not grey.</summary>
     public float NightR { get; set; } = 0.10f;

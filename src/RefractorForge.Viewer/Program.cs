@@ -534,6 +534,7 @@ uniform int uGame; uniform vec3 uGSun; uniform vec3 uGBack; uniform vec3 uGAmb;
 // uGAmb then carries ambientColor + globalAmbientColor.
 uniform int uBf42;
 uniform int uVertexLit;                                   // the mesh has no tangent frame: the game draws it fixed-function
+uniform vec2 uIllumPrev;   // the Appearance panel's brightness on this object: x level, y 1 = selfillum, 2 = lightmap floor, 0 none
 uniform vec3 uMatDif; uniform vec3 uSelfIllum;            // the part's materialDiffuse and selfillum (1 / 0 for an ordinary material)
 uniform vec3 uMatAmb;                                     // the part's materialAmbient (1 for an ordinary material)
 uniform float uLightCut;                                  // how much of the two lights an unlightmapped object LOSES in terrain shadow (0 = none)
@@ -616,6 +617,10 @@ void main(){
     }
     vec3 base = (uUseTex==1) ? tc.rgb : uColor;
     float a   = (uUseTex==1) ? tc.a   : 1.0;
+    // The selfillum the object will have: its shader's, or the Appearance panel's level while it is previewed or once
+    // applied (the editor does not re-read a changed shader until the level is opened again).
+    vec3 selfI = (uIllumPrev.y == 1.0) ? max(uSelfIllum, vec3(uIllumPrev.x)) : uSelfIllum;
+    vec3 prevAdd = (uIllumPrev.y == 1.0) ? vec3(uIllumPrev.x) : vec3(0.0);
     // The alpha test is INDEPENDENT of the blend mode - a blended material can carry an alphaTestRef too, and the
     // engine runs both. uAlphaRef is 0 for materials that never discard. Still gated on uAlphaEnable so the
     // transparency toggle turns everything solid.
@@ -633,10 +638,11 @@ void main(){
         // BF1942 keeps a lamp's COLOUR in a 24-bit map (GC_Bespin_Night ships them); BfVietnam's shader reads .b only.
         vec3 lmc = (uLmColour == 1) ? lmt.rgb : vec3(lmt.b);
         if (uBf42 == 1) lmc = min(2.0 * lmc, vec3(1.0));
+        if (uIllumPrev.y == 2.0) lmc = max(lmc, vec3(uIllumPrev.x));   // a lifted lightmap floor
         vec3 lmv = max(lmc, placedLights(vWorld, ln));
         float ndl = abs(dot(ln, normalize(uLightDir)));
         vec3 d = lmv * uDifLight * ndl + min(2.0 * uLmAmbient, vec3(0.6));
-        c = base * uTint * min(d, vec3(1.0));
+        c = base * uTint * min(d + prevAdd, vec3(1.0));
         if (uGame == 1) {
             // The mesh's own normals here are cross(b-a, c-a), which points INTO a Refractor mesh; the engine's are
             // the outward ones.
@@ -646,9 +652,10 @@ void main(){
             // blue channel scaling both lights; one without is lit per vertex, the lights' sum clamped to 1 first
             // and the map applied channel by channel.
             vec3 lmg = vec3(lmt.b);
+            if (uIllumPrev.y == 2.0) lmg = max(lmg, vec3(uIllumPrev.x));
             // Fixed-function: the vertex colour is the lights x materialDiffuse + selfillum, clamped, UNDER the
             // lightmap - so selfillum 1 leaves texture x (lightmap + LMambient) on every face (measured).
-            if (uVertexLit == 1) { two = min(uMatDif * two + uSelfIllum, vec3(1.0)); lmg = lmt.rgb; }
+            if (uVertexLit == 1) { two = min(uMatDif * two + selfI, vec3(1.0)); lmg = (uIllumPrev.y == 2.0) ? max(lmt.rgb, vec3(uIllumPrev.x)) : lmt.rgb; }
             c = base * uTint * min(lmg * two + uLmAmbient, vec3(1.0));
             if (uBf42 == 1) c = base * uTint * min(2.0 * lmt.rgb, vec3(1.0));
         }
@@ -663,7 +670,7 @@ void main(){
         // reason it is flat-lit is its arbitrary normals, which a coloured key light does not fix.
         vec3 d = (uAlphaTest==1) ? (uAmbLight + uDifLight) * (0.78 + 0.22*ndl*vis)
                                  : uAmbLight + uDifLight*ndl*vis;
-        c = base * uTint * d;
+        c = base * uTint * (uIllumPrev.y == 1.0 ? min(d + prevAdd, vec3(1.0)) : d);
         if (uGame == 1) {
             vec3 gn = -n; vec3 sunL = normalize(uLightDir); vec3 backL = vec3(-sunL.x, sunL.y, -sunL.z);
             vec3 two = uGSun * max(dot(gn, sunL), 0.0) + uGBack * max(dot(gn, backL), 0.0);
@@ -677,7 +684,7 @@ void main(){
             // The material's three numbers were left out, so every object whose .rs changes them - BfVietnam's palms
             // and trees are diffuse .5, ambient .4, selfillum .3 - was drawn about twice too bright on its lit side
             // and without its own glow. An ordinary material is 1 / 1 / 0, and draws exactly as before.
-            c = base * uTint * min(uMatDif * two + uMatAmb * uGAmb + uSelfIllum, vec3(1.0));
+            c = base * uTint * min(uMatDif * two + uMatAmb * uGAmb + selfI, vec3(1.0));
             // Leaf cards with no alpha-test ref of their own keep the flat look they had (their normals face every way).
             if (uAlphaTest==1) c = base * uTint * min((uGSun + uGBack) * 0.3 * (1.0 - uLightCut) + vec3(0.35) + uGAmb, vec3(1.0));
             if (uBf42 == 1) c = base * uTint * min(2.0 * (uMatDif * uGSun * max(dot(gn, sunL), 0.0) + uGAmb), vec3(1.0));
@@ -851,6 +858,10 @@ int lmQuality = 2;                 // 0 draft, 1 good, 2 high, 3 ultra - see App
 // Battlefield Vietnam: the object lightmaps are baked by the Realistic Lighting solve (its light, its quality) rather
 // than by one of the tiers above. Chosen as the top entry of Lightmap quality, where BF1942 still has Ultra.
 bool lmUseRealistic = false;
+// The traced bake's rays on the graphics card (VkTrace) - about fifteen times faster on an RTX 4060, checked against
+// the CPU at the start of every bake. Off, or with no such card, the CPU traces them as it always has.
+bool rlUseGpu = true;
+string rlGpuNote = "";
 int lmBakeSamples = 3;
 float lmTexelsPerMetre = 40f;
 int lmBakeMaxSize = 1024;
@@ -1015,6 +1026,8 @@ bool sndStereo = false; int sndAudioRate = 22050;   // the imported sound's chan
 bool lightDragging = false;     // dragging the selected light in the viewport
 float lightDragOffset = 0f;     // its height above the ground when the drag began, so a drag follows terrain
 bool lightDragVertical = false; // Shift-drag raises and lowers instead of moving across the ground
+float lightDragPlaneY = 0f;      // an underground light slides on this level plane (its own height) ...
+Vector2 lightDragGrab;           // ... keeping the offset between the light and where the plane was grabbed
 string[] levelArchives = Array.Empty<string>();   // all level .rfa (base + patches); empty when the level is a FOLDER
 string[] meshArchives = Array.Empty<string>();     // standardMesh/objects .rfa + patches - no limit
 string[] texPicks = Array.Empty<string>();   // texture*.rfa the user picked (their folders are also scanned for siblings)
@@ -1632,7 +1645,8 @@ bool gameLighting = false;                 // the viewport draws ground and obje
 RefractorForge.Render.ObjectLightmapBaker.Physical? lmPhysical = null;   // set while a traced object bake runs
 bool[]? lmJobColour = null;     // per bake job: the traced map carries colour (a mesh the game lights per vertex)
 string lmColourNote = "";       // what the last bake had to do to fit its colour maps into the game
-const long LightmapColourBudgetBytes = 750L * 1048576;   // 24-bit lightmap files a level may carry, both games (see FinishObjectLightmapBake).
+// The colour lightmaps a level may carry (see FinishObjectLightmapBake): the level's own setting, Lighting > Bake.
+long LightmapColourBudgetBytes() => (long)(Math.Clamp(lightRig.LightmapBudgetMB, 25f, 1500f) * 1048576.0);
                                                           // Raised from 500 at the user's request (2026-11-29). 864 MB crashed the BfVietnam client.
 RefractorForge.Formats.Terrain.LightRig? rlRig = null;                   // the lamps as they were when it started
 bool rlBaking = false;                     // the GROUND stage; the object stage reuses the lightmap bake's state
@@ -1645,7 +1659,7 @@ RefractorForge.Render.GroundLightBake.Result? rlGround = null;
 Texture2D? rlLitGround = null;
 RefractorForge.Render.DaylightModel? rlDay = null;
 RefractorForge.Render.DaylightModel.Fitted? rlFit = null;
-string? shotPath = Array.IndexOf(args, "--shot") is int si and >= 0 && si + 1 < args.Length ? args[si + 1] : null; int shotFrames = 0;
+string? shotPath = Array.IndexOf(args, "--shot") is int si and >= 0 && si + 1 < args.Length ? args[si + 1] : null; int shotFrames = 0; bool shotBakeDone = false;   // --shot with --bake-rl-objects waits for the bake
 LightingState? lightingAsOpened = null;      // what "Reset lighting" goes back to
 bool lightingOpenLamps = false;             // the Lighting window opens with its Lamps section unfolded (the old Night Lighting entries)
 bool gameColoursByHand = false;            // the Init.con colours were edited by hand since the last traced bake
@@ -1677,6 +1691,8 @@ HashSet<int> traceNoSelection = new();
 bool nightColourLightmaps = true;      // BF1942 keeps a lamp's colour in a 24-bit object lightmap; BFV reads .b only
 int nightQuality = 1;                  // 0 draft (hard shadows), 1 good, 2 high (soft, many samples)
 bool nightBakeGround = true, nightBakeObjects = true, nightBakeGlows = true;
+bool scrollToSelLight = false;          // test (--open-lamps): scroll the Lighting window to the selected light once
+bool lightsUnderground = false;        // BfVietnam: "Add at camera" puts the light where the camera is, as a tunnel light
 bool nightPlacing = false;             // next click on the ground adds a light there (Shift keeps placing)
 int nightPresetIdx = 0;                // LightPreset.All index for new lights
 NightBake.Scene? nightScene = null;    // the level's geometry as lamp occluders, built per bake
@@ -1691,6 +1707,13 @@ float nightMoonLevel = 0.25f;          // what a moonlit face is written as in a
 // engine, see NightBake.AverageLamp), so the most it can take is a uniform level and colour per instance. On by
 // default for the night bake: it is the only way a lamp reaches the o_cl_* city blocks, sandbags and cots at all.
 bool nightUniformUnwrapless = true;
+// The Appearance panel's brightness in the viewport. While the panel shows, the selected objects are drawn at the
+// slider's level (a selfillum on their level shader, or a lifted lightmap floor); once applied the level stays on them,
+// because the editor does not re-read a changed shader or lightmap until the level is opened again.
+Dictionary<string, float> illumAppliedTpl = new(StringComparer.OrdinalIgnoreCase);   // template -> selfillum applied
+Dictionary<string, float> illumAppliedLm = new(StringComparer.Ordinal);              // object id -> lightmap floor applied
+Dictionary<int, int> illumPreviewKind = new();     // selected object index -> 1 shader, 2 lightmap - while the panel shows
+int illumPreviewFrame = -10;
 Vector3?[]? lmFallbackRgb = null;      // per job: the uniform value for a mesh the rasteriser could not unwrap
 float lmMoonLevel = 1f;                // the sun level the running object bake writes; 1 for a day bake
 float brightenLevel = 0.65f;
@@ -2295,8 +2318,51 @@ window.Render += dt =>
             steadyLogged = true; Console.WriteLine($"Rendering steadily ({renderedFrames} frames).");
             // --traced: switch the traced view on by itself once the editor is up, for testing it without a click.
             if (args.Contains("--open-lighting")) showRealLight = true;
+            if (args.Contains("--no-terrain")) showTerrain = false;   // test: look at underground objects
+            // test: --bake-rl-objects [tier] runs the traced bake's "Object lightmaps only", unsaved; --no-gpu keeps it on the CPU.
+            if (args.Contains("--no-gpu")) rlUseGpu = false;
+            // test: --select-template <name> [level] selects the first placement of a template (and sets the Appearance slider).
+            if (Array.IndexOf(args, "--select-template") is int stq and >= 0 && stq + 1 < args.Length && so is not null)
+            {
+                selected = so.Objects.FindIndex(x => x.Template.Equals(args[stq + 1], StringComparison.OrdinalIgnoreCase));
+                multi.Clear();
+                if (stq + 2 < args.Length && float.TryParse(args[stq + 2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float bl)) brightenLevel = bl;
+            }
+            // test: --bake-rl [tier] runs the whole traced bake (ground, then objects), unsaved.
+            if (Array.IndexOf(args, "--bake-rl") is int bf and >= 0)
+            {
+                if (bf + 1 < args.Length && int.TryParse(args[bf + 1], out int tierAll)) { lmQuality = tierAll; ApplyLightmapQuality(); }
+                BakeRealisticLighting();
+            }
+            if (Array.IndexOf(args, "--bake-rl-objects") is int bq and >= 0)
+            {
+                if (bq + 1 < args.Length && int.TryParse(args[bq + 1], out int tierArg)) { lmQuality = tierArg; ApplyLightmapQuality(); }
+                bool wasRl = lmUseRealistic;
+                lmUseRealistic = true;
+                // --selected-only: just the object(s) --select-template picked (the sewer, say), not the whole level.
+                lmSelectedOnly = args.Contains("--selected-only") && selected >= 0;
+                if (lmSelectedOnly) { multi.Clear(); multi.Add(selected); }
+                BakeObjectLightmaps();
+                lmUseRealistic = wasRl;
+            }
+            // test: --lmready-rerun <dir> runs Lightmap-ready "apply" again for every type made before (see LmReadyPoll).
+            if (args.Contains("--lmready-rerun"))
+            {
+                StartLmReadyScan();
+                StartLmReadyApply(lmReadyManifest.Placed.Keys.ToList());
+                Console.WriteLine($"--lmready-rerun: re-applying {lmReadyManifest.Placed.Count} type(s), {lmReadyManifest.Splits.Count} split mesh(es) in the manifest.");
+            }
+            if (args.Contains("--add-fittings")) Console.WriteLine($"--add-fittings: {AddLightsAtFittings(out int fitMovedT)} light(s) added, {fitMovedT} moved.");   // test: the fitting half of "Under lamp objects", unsaved
+            if (args.Contains("--open-lamps")) { showRealLight = true; lightingOpenLamps = true; scrollToSelLight = true; if (lightRig.Lights.Count > 0) { selLight = 0; lightMulti.Clear(); } }   // test: the Lamps section, first light selected
             if (args.Contains("--clean-view")) { lockedObjectIds.Clear(); lockedGameplayKeys.Clear(); showLog = false; showVehicles = false; showControlPoints = false; showSpawns = false; gridOn = false; }   // test: no lock tint, log or markers in a shot
             // test: --look-at x y z [distance] puts the camera that far from a point, looking at it from the south-west.
+            // test: --cam x y z yawDeg pitchDeg puts the camera exactly there (yaw 0 = looking north, +Z).
+            if (Array.IndexOf(args, "--cam") is int ca and >= 0 && ca + 5 < args.Length)
+            {
+                var ic = System.Globalization.CultureInfo.InvariantCulture;
+                cam.Position = new Vector3(float.Parse(args[ca + 1], ic), float.Parse(args[ca + 2], ic), float.Parse(args[ca + 3], ic));
+                cam.Yaw = float.Parse(args[ca + 4], ic) * MathF.PI / 180f; cam.Pitch = float.Parse(args[ca + 5], ic) * MathF.PI / 180f;
+            }
             if (Array.IndexOf(args, "--look-at") is int la and >= 0 && la + 3 < args.Length)
             {
                 var ic = System.Globalization.CultureInfo.InvariantCulture;
@@ -2603,6 +2669,16 @@ void OnLoad()
                     float perPixel = 0.15f;
                     if (kb is not null && (kb.IsKeyPressed(Key.ControlLeft) || kb.IsKeyPressed(Key.ControlRight))) perPixel *= 0.25f;
                     l.Position = new Vec3(l.Position.X, l.Position.Y - d.Y * perPixel, l.Position.Z);
+                    lightDragPlaneY = l.Position.Y;
+                }
+                else if (l.Underground)
+                {
+                    // In a tunnel the terrain is overhead: a ray from the camera meets it from below, or not at all,
+                    // so the light jumped away or would not move. It slides on a level plane at its own height
+                    // instead, as a lamp along a tunnel should; Shift-drag still raises and lowers it.
+                    var dray = Picking.ScreenToRay(cam, pos.X, pos.Y, window.FramebufferSize.X, window.FramebufferSize.Y);
+                    if (RayAtHeight(dray, lightDragPlaneY) is { } hp)
+                        l.Position = new Vec3(hp.X + lightDragGrab.X, lightDragPlaneY, hp.Z + lightDragGrab.Y);
                 }
                 else if (terrainPick is not null)
                 {
@@ -2947,6 +3023,13 @@ void OnLoad()
                         lightDragging = true;
                         lightDragVertical = kb is not null && (kb.IsKeyPressed(Key.ShiftLeft) || kb.IsKeyPressed(Key.ShiftRight));
                         lightDragOffset = ll.Position.Y - GroundUnder(ll.Position.X, ll.Position.Z);
+                        lightDragPlaneY = ll.Position.Y;
+                        lightDragGrab = Vector2.Zero;
+                        if (ll.Underground)
+                        {
+                            var gray = Picking.ScreenToRay(cam, lastMouse.X, lastMouse.Y, window.FramebufferSize.X, window.FramebufferSize.Y);
+                            if (RayAtHeight(gray, lightDragPlaneY) is { } g0) lightDragGrab = new Vector2(ll.Position.X - g0.X, ll.Position.Z - g0.Z);
+                        }
                     }
                     // Selecting a light clears the object selection, so the two never look simultaneously active.
                     multi.Clear(); selected = -1; SyncTransformEdit();
@@ -6188,7 +6271,14 @@ void DoSaveCore()
                 var odir = System.IO.Directory.EnumerateDirectories(levelDir, "ObjectLightMaps", System.IO.SearchOption.AllDirectories).FirstOrDefault()
                         ?? System.IO.Path.Combine(levelDir, "ObjectLightMaps");
                 System.IO.Directory.CreateDirectory(odir);
-                foreach (var (name, bytes) in bakedObjectLightmaps) System.IO.File.WriteAllBytes(System.IO.Path.Combine(odir, name), bytes);
+                foreach (var (name, bytes) in bakedObjectLightmaps)
+                {
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(odir, name), bytes);
+                    // The other-extension twin goes: the game reads a .dds over a .tga of the same name.
+                    string twin = name.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) ? name[..^4] + ".tga"
+                                : name.EndsWith(".tga", StringComparison.OrdinalIgnoreCase) ? name[..^4] + ".dds" : "";
+                    if (twin.Length > 0 && System.IO.File.Exists(System.IO.Path.Combine(odir, twin))) System.IO.File.Delete(System.IO.Path.Combine(odir, twin));
+                }
                 Console.WriteLine($"   Wrote {bakedObjectLightmaps.Count} baked object lightmap(s) -> ObjectLightMaps/");
             }
             catch (Exception ex) { Console.WriteLine($"   object-lightmap save failed: {ex.Message}"); }
@@ -6274,7 +6364,15 @@ void DoSaveCore()
         // every piece's hash at that version - what "changed here since" and "changed there since" are measured from.
         if (SyncRecordForSave() is { } syncRec) wxFiles.Add((RefractorForge.Collab.SyncRecord.EntryLeaf, syncRec.ToBytes()));
 
-        var names = RefractorForge.Formats.LevelSaver.RepackToRfa(baseRfa, baseRfa, so, heightmap, materialMap, gameplayEdit, growth, BakeShadowLsb(), (waterLevelEdited || cfg.WriteWaterBelow) ? cfg : null, extras, wxFiles, gameplayMode: editGameMode);
+        // A lightmap baked as .dds retires the .tga of the same name, and the other way round: the game reads the .dds
+        // when both are there, so a leftover one would hide every later bake of that object.
+        var lmTwins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var n in bakedObjectLightmaps.Keys)
+            if (n.EndsWith(".dds", StringComparison.OrdinalIgnoreCase)) lmTwins.Add(n[..^4] + ".tga");
+            else if (n.EndsWith(".tga", StringComparison.OrdinalIgnoreCase)) lmTwins.Add(n[..^4] + ".dds");
+        Func<string, bool>? lmDrop = lmTwins.Count == 0 ? null
+            : n => { var f = n.Replace('\\', '/'); return f.Contains("/objectlightmaps/", StringComparison.OrdinalIgnoreCase) && lmTwins.Contains(f[(f.LastIndexOf('/') + 1)..]); };
+        var names = RefractorForge.Formats.LevelSaver.RepackToRfa(baseRfa, baseRfa, so, heightmap, materialMap, gameplayEdit, growth, BakeShadowLsb(), (waterLevelEdited || cfg.WriteWaterBelow) ? cfg : null, extras, wxFiles, gameplayMode: editGameMode, drop: lmDrop);
         if (names.Count == 0) { Toast(Loc.T("Nothing changed - nothing written.")); return; }
 
         // POST-SAVE VALIDATION: decode every entry of the written archive with the independent engine-validated
@@ -8237,9 +8335,14 @@ void RevertGroundToOriginal()
     // The copy taken before the first bake is exact. Without one - nothing has ever baked here, or the level was
     // already baked when it was first opened - the best original available is the tiles this session loaded.
     var src = PreBakeGround();
-    bool exact = src is not null && src.Width == atlasCpu.Width && src.Height == atlasCpu.Height;
-    if (src is not null && !exact)
-        Console.WriteLine($"The pre-bake ground copy is {src.Width}x{src.Height} but the atlas is {atlasCpu.Width}x{atlasCpu.Height} - falling back to the tiles as loaded.");
+    bool exact = src is not null;
+    // A bake saves the tiles larger, so the copy can be smaller than the ground now: it is scaled up, not passed over
+    // for the tiles as loaded - those carry the bakes this is meant to undo.
+    if (src is not null && (src.Width != atlasCpu.Width || src.Height != atlasCpu.Height))
+    {
+        Console.WriteLine($"The pre-bake ground copy is {src.Width}x{src.Height}; scaled to the atlas's {atlasCpu.Width}x{atlasCpu.Height}.");
+        src = RefractorForge.Render.GroundLightBake.ScaledTo(src, atlasCpu.Width, atlasCpu.Height);
+    }
     var from = exact ? src : terrainTex?.BakeAtlas(atlasCpu.Width);
     if (from is null) { Toast(Loc.T("Nothing to revert to: this level has no original ground to restore.")); return; }
 
@@ -8269,21 +8372,24 @@ string GroundBakeSummary()
     if (atlasCpu is null) return "";
     var src = PreBakeGround();
     if (src is null) return Loc.T("No copy of the ground has been kept yet - the first bake takes one, and Revert can then put the ground back exactly.");
-    if (src.Width != atlasCpu.Width || src.Height != atlasCpu.Height)
-        return Loc.T("The kept copy of the ground does not match this atlas - Revert falls back to the tiles as loaded.");
-
     if (groundDiffVersion != groundAtlasVersion)
     {
         groundDiffVersion = groundAtlasVersion;
+        // The copy can be smaller than the atlas (a bake saves the tiles larger): each atlas texel is compared with
+        // the copy's texel at the same place, allowing a little for the scaling.
         var a = atlasCpu.Rgba; var b = src.Rgba;
-        long n = Math.Min(a.Length, b.Length) / 4;
+        int aw = atlasCpu.Width, ah = atlasCpu.Height, bw = src.Width, bh = src.Height;
+        bool same = aw == bw && ah == bh;
+        int tol = same ? 0 : 6;
+        long n = (long)aw * ah;
         long stride = Math.Max(1, n / 1_000_000);
         long seen = 0, diff = 0;
         for (long i = 0; i < n; i += stride)
         {
-            long o = i * 4;
+            long x = i % aw, y = i / aw;
+            long o = i * 4, q = ((y * bh / ah) * bw + x * bw / aw) * 4;
             seen++;
-            if (a[o] != b[o] || a[o + 1] != b[o + 1] || a[o + 2] != b[o + 2]) diff++;
+            if (Math.Abs(a[o] - b[q]) > tol || Math.Abs(a[o + 1] - b[q + 1]) > tol || Math.Abs(a[o + 2] - b[q + 2]) > tol) diff++;
         }
         groundDiffShare = seen == 0 ? 0 : (double)diff / seen;
     }
@@ -9110,7 +9216,8 @@ void BakeObjectLightmaps()
     var results = new Texture2D?[jobs.Count];
     var fallbackLit = new float[jobs.Count];
     var hmRef = heightmap; var cfgRef = cfg; var rigRef = lightRig.Lights.Count > 0 ? lightRig : null;
-    int samplesRef = lmBakeSamples;
+    int samplesRef = lmPhysical is not null ? RlSubSamples() : lmBakeSamples;
+    int lampSamplesRl = RlLampSamples();
     // Placed lights are shadowed by the whole level (every building and prop as an occluder), softened over each
     // lamp's source size, and keep their colour on BF1942. The occluder is shared with the night bake when one is
     // running; otherwise it is built here, on this thread, from meshes that are already resolved.
@@ -9149,8 +9256,18 @@ void BakeObjectLightmaps()
     var physRef = lmPhysical; var physRig = rlRig;
     var jobColour = new bool[jobs.Count]; lmJobColour = jobColour;   // maps that carry colour and must be written 24-bit
     var jobPrimary = jobs.Select(j => j.Primary).ToArray();
+    bool gpuWanted = rlUseGpu && physRef is not null;
     lmTask = System.Threading.Tasks.Task.Run(() =>
     {
+        // The traced bake's rays on the graphics card, when there is one and it agrees with the CPU on this level's
+        // own scene; otherwise the CPU, as before. Everything around the rays stays on the CPU either way.
+        RefractorForge.VkTrace.VulkanBakeGatherer? gpuBake = null;
+        if (gpuWanted && physRef is not null && !token.IsCancellationRequested)
+        {
+            gpuBake = StartGpuBake(physRef, physRig);
+            if (gpuBake is not null) physRef = physRef with { Gpu = gpuBake };
+        }
+        var gpuClock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             System.Threading.Tasks.Parallel.For(0, jobMeshes.Length,
@@ -9165,7 +9282,7 @@ void BakeObjectLightmaps()
                     // A far LOD's surface does not lie exactly on the near LOD the scene holds, so its samples
                     // start a little further out; otherwise half of them begin inside the wall.
                     var ph = (jobPrimary[i] ? physRef : physRef with { SurfaceOffset = 0.08f }) with { VertexLit = jobMeshes[i].VertexLit };
-                    var pm = ObjectLightmapBaker.BakePhysical(jobMeshes[i], worlds[i], sizes[i], samplesRef, ph, physRig, 2, token);
+                    var pm = ObjectLightmapBaker.BakePhysical(jobMeshes[i], worlds[i], sizes[i], samplesRef, ph, physRig, lampSamplesRl, token);
                     results[i] = pm?.Map;
                     if (pm is { Colour: true }) jobColour[i] = true;
                     if (pm is not null)
@@ -9190,7 +9307,63 @@ void BakeObjectLightmaps()
             });
         }
         catch (OperationCanceledException) { }
+        finally
+        {
+            if (gpuBake is not null)
+            {
+                string note = gpuBake.Failure is { } why
+                    ? string.Format(Loc.T("The graphics card stopped partway ({0}); the rest was traced on the CPU."), why)
+                    : string.Format(Loc.T("Traced on {0}: {1:N0} points, the card busy {2:0} s of {3:0} s."),
+                                    gpuBake.DeviceName, gpuBake.Points, gpuBake.GpuMs / 1000.0, gpuClock.Elapsed.TotalSeconds);
+                Console.WriteLine("   " + note + $" (card: sun + lamps {gpuBake.PassMs.Sun / 1000:0} s, sky + bounce {gpuBake.PassMs.Hemi / 1000:0} s)");
+                rlGpuNote = note;
+                gpuBake.Dispose();
+            }
+        }
     }, token);
+}
+
+// The traced bake's rays on the graphics card (VkTrace): the bake's own scene, light and lamps put on the card, then
+// checked against the CPU on a few thousand points of this level before the bake trusts it. Null - and the bake runs
+// on the CPU as it always has - when there is no discrete card with hardware ray tracing, or it disagrees. Runs on the
+// bake's worker thread.
+RefractorForge.VkTrace.VulkanBakeGatherer? StartGpuBake(ObjectLightmapBaker.Physical ph, LightRig? rig)
+{
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var g = RefractorForge.VkTrace.VulkanBakeGatherer.Create(ph.Scene, ph.Day, rig, out var status);
+    if (g is null)
+    {
+        rlGpuNote = string.Format(Loc.T("Traced on the CPU: {0}"), status);
+        Console.WriteLine("   " + rlGpuNote);
+        return null;
+    }
+    // Points on the level's own surfaces, a hair off the side each one faces; a third trace the hemisphere.
+    var f = ph.Scene.ExportFlat();
+    var rnd = new Random(1942);
+    int n = Math.Min(3072, f.A.Length);
+    var pos = new Vector3[n]; var nrm = new Vector3[n];
+    for (int i = 0; i < n; i++)
+    {
+        int t = rnd.Next(f.A.Length);
+        float u = (float)rnd.NextDouble(), v = (float)rnd.NextDouble();
+        if (u + v > 1f) { u = 1f - u; v = 1f - v; }
+        var nn = Vector3.Cross(f.E1[t], f.E2[t]);
+        nn = nn.LengthSquared() > 1e-12f ? -Vector3.Normalize(nn) : Vector3.UnitY;
+        nrm[i] = nn; pos[i] = f.A[t] + f.E1[t] * u + f.E2[t] * v + nn * 0.01f;
+    }
+    var cmp = RefractorForge.Render.BakeGatherCheck.Compare(g, ph.Scene, ph.Day, rig, pos, nrm, ph.Budget, 2);
+    if (cmp is not { Ok: true } c)
+    {
+        rlGpuNote = cmp is { } bad
+            ? string.Format(Loc.T("Traced on the CPU: the graphics card did not match it (sun {0:P1}, soft light {1:P1} apart)."), bad.SunMismatch, bad.SoftError)
+            : string.Format(Loc.T("Traced on the CPU: the graphics card failed its check ({0})."), g.Failure ?? "?");
+        Console.WriteLine("   " + rlGpuNote);
+        g.Dispose();
+        return null;
+    }
+    Console.WriteLine($"   Tracing on {g.DeviceName}: it matches the CPU on {n} points of this level (sun {c.SunMismatch:P2}, soft light {c.SoftError:P2} apart) "
+                      + $"and was {c.CpuMs / Math.Max(c.GpuMs, 0.01f):0}x faster there; ready in {sw.Elapsed.TotalSeconds:0.0} s.");
+    return g;
 }
 
 // The GL-side half of the bake: runs on the render thread once the worker is done, because uploading the maps and
@@ -9252,6 +9425,7 @@ void FinishObjectLightmapBake()
             continue;
         }
         if (primary) { olm.AddBaked(o.Template, x, y, z, tex); baked++; } else lodMaps++;
+        olm.AddBakedMesh(fileBase, x, y, z, tex);   // every mesh's own map too: a Bundle's children draw with theirs
         // A 24-bit map keeps the lamps' colour (BF1942 reads it - GC_Bespin_Night ships exactly this); the grey
         // palette form is what BfVietnam's .b-only shader wants and what every retail map is.
         // A traced map for a mesh the game lights per vertex is solved per channel: 24-bit too (BfVietnam reads a
@@ -9266,10 +9440,33 @@ void FinishObjectLightmapBake()
     // ran the client out of memory while loading - it died creating effects/particles.fx at 2 GB (2026-11-28).
     // So: a map with no colour to speak of is written 8-bit through the palette, and the largest of the rest are
     // halved, one at a time, until the 24-bit maps fit the budget.
+    //
+    // BfVietnam: the colour maps go out as DXT1 .dds with mipmaps, which the game reads exactly like the .tga (measured
+    // on rf_lmdds, 2026-11-30: same patches, same orientation; a DXT1 with NO mipmaps is ignored, and a .dds wins over
+    // a .tga of the same name). The files are about 4.5 times smaller - but the game unpacks a lightmap when it loads
+    // it, so a DXT1 map costs its memory in full and counts in full (LightmapBudget.Dxt1CostPerTexel: al_vietnas at
+    // full size, counted as an eighth, crashed on load). Battlefield 1942 keeps the .tga: unmeasured.
     if (tracedColour.Count > 0)
     {
-        var plan = RefractorForge.Render.LightmapBudget.Fit(tracedColour.Select(t => t.Tex).ToList(), LightmapColourBudgetBytes);
-        int grey = 0, halved = 0; long bytes = 0;
+        // 24-bit .tga, by the user's choice (2026-11-30): DXT1 cannot hold a lightmap's colour exactly - its 5:6:5
+        // block endpoints tinted and stepped the dark gradients that a lightmap-ready copy shows at full strength - and
+        // with the .mem4gb exe patch the game has the memory for exact colour. The DXT1 path is kept, switched off.
+        // Saving a .tga still retires a .dds of the same name (the game would read the .dds over it).
+        bool dxt = false;
+        double cost = dxt ? RefractorForge.Render.LightmapBudget.Dxt1CostPerTexel : 3.0;
+        var plan = RefractorForge.Render.LightmapBudget.Fit(tracedColour.Select(t => t.Tex).ToList(), LightmapColourBudgetBytes(), cost);
+        int grey = 0, halved = 0; long bytes = 0, counted = 0; double err = 0; int errMaps = 0;
+        // The careful DXT1 fit (DxtEncoder.EncodeDxt1MippedCareful) costs several times the plain one: every map is
+        // encoded here first, across all cores, so the render thread does not stall for minutes on a big level.
+        var dxtOut = new byte[]?[tracedColour.Count];
+        if (dxt)
+            System.Threading.Tasks.Parallel.For(0, tracedColour.Count, i =>
+            {
+                if (!plan[i].Colour) return;
+                var t0 = tracedColour[i].Tex;
+                for (int h = 0; h < plan[i].Halvings; h++) t0 = RefractorForge.Render.LightmapBudget.Halve(t0);
+                dxtOut[i] = RefractorForge.Render.DxtEncoder.EncodeDxt1MippedCareful(t0);
+            });
         for (int i = 0; i < tracedColour.Count; i++)
         {
             var (key, tex) = tracedColour[i];
@@ -9278,11 +9475,31 @@ void FinishObjectLightmapBake()
             var t = tex;
             for (int h = 0; h < p.Halvings; h++) t = RefractorForge.Render.LightmapBudget.Halve(t);
             if (p.Halvings > 0) halved++;
-            var enc = TgaTexture.EncodeRgb24(t);
-            bytes += enc.Length;
-            bakedObjectLightmaps[key] = enc;
+            counted += (long)(t.Width * (long)t.Height * cost);
+            if (dxt)
+            {
+                var enc = dxtOut[i]!;
+                bytes += enc.Length;
+                bakedObjectLightmaps.Remove(key);
+                bakedObjectLightmaps[key[..^4] + ".dds"] = enc;
+                // How far the compression moves a texel, on a sample of the maps (0..255, mean over the channels).
+                if (errMaps < 24 && DdsTexture.Decode(enc) is { } back && back.Width == t.Width)
+                {
+                    double e = 0; int n = t.Width * t.Height;
+                    for (int k = 0; k < n * 4; k++) if ((k & 3) != 3) e += Math.Abs(back.Rgba[k] - t.Rgba[k]);
+                    err += e / (n * 3); errMaps++;
+                }
+            }
+            else
+            {
+                var enc = TgaTexture.EncodeRgb24(t);
+                bytes += enc.Length;
+                bakedObjectLightmaps[key] = enc;
+            }
         }
-        Console.WriteLine($"   Traced colour maps: {tracedColour.Count - grey} written 24-bit ({bytes / 1048576.0:0} MB, {halved} at reduced size to fit {LightmapColourBudgetBytes / 1048576} MB), {grey} without colour written 8-bit.");
+        Console.WriteLine(dxt
+            ? $"   Traced colour maps: {tracedColour.Count - grey} written as DXT1 .dds ({bytes / 1048576.0:0} MB of files, counting {counted / 1048576.0:0} MB of the {LightmapColourBudgetBytes() / 1048576} MB budget; {halved} at reduced size; compression moves a texel {(errMaps > 0 ? err / errMaps : 0):0.0} of 255 on average), {grey} without colour written 8-bit."
+            : $"   Traced colour maps: {tracedColour.Count - grey} written 24-bit ({bytes / 1048576.0:0} MB, {halved} at reduced size to fit {LightmapColourBudgetBytes() / 1048576} MB), {grey} without colour written 8-bit.");
         lmColourNote = halved > 0
             ? string.Format(Loc.T("{0} of the colour lightmaps were written at reduced size so the game can hold them all."), halved) : "";
     }
@@ -9292,10 +9509,19 @@ void FinishObjectLightmapBake()
     glObjects?.SetObjectLightmaps(gl, objectLightmaps, so, meshLib);
     string qName = RefractorForge.Render.LightmapQuality.For(lmQuality).Name.ToLowerInvariant();
     Console.WriteLine($"Baked {baked} object lightmap(s) + {lodMaps} far-LOD map(s) from the editor sun at {qName} quality " +
-                      $"({lmBakeSamples}x{lmBakeSamples} samples/texel, {lmTexelsPerMetre:0} texels/m, max {lmBakeMaxSize}px) " +
+                      $"({(lmPhysical is not null ? RlSubSamples() : lmBakeSamples)}x{(lmPhysical is not null ? RlSubSamples() : lmBakeSamples)} samples/texel, {lmTexelsPerMetre:0} texels/m, max {lmBakeMaxSize}px) " +
                       $"in {appClock - lmBakeStarted:0.0}s; {noUnwrap} mesh(es) have no lightmap unwrap and are left without a map " +
                       $"(the retail game lights those dynamically - writing a blank one turns the scene white), " +
                       $"{noSlot} object(s) have no lightmap slot at all and are sun-lit in the game.");
+    shotBakeDone = true;
+    // test: --dump-baked <dir> writes what this bake produced (the files Save would put in ObjectLightmaps/).
+    if (Array.IndexOf(Environment.GetCommandLineArgs(), "--dump-baked") is int dbi and >= 0 && dbi + 1 < Environment.GetCommandLineArgs().Length)
+    {
+        string dumpDir = Environment.GetCommandLineArgs()[dbi + 1];
+        Directory.CreateDirectory(dumpDir);
+        foreach (var kv in bakedObjectLightmaps) File.WriteAllBytes(Path.Combine(dumpDir, Path.GetFileName(kv.Key)), kv.Value);
+        Console.WriteLine($"--dump-baked: {bakedObjectLightmaps.Count} file(s) written to {dumpDir}.");
+    }
     lmBaking = false; lmJobs = null; lmResults = null; lmFallbackLit = null; lmFallbackRgb = null;
     lmCancel?.Dispose(); lmCancel = null; lmTask = null;
     if (uniform > 0) Console.WriteLine($"   {uniform} object(s) without a lightmap unwrap got a UNIFORM lamp level (the engine reads one texel for those).");
@@ -9656,6 +9882,7 @@ void OnRender(double dt)
             glObjects.FlatShading = objectView is 1 or 3;   // Battlecraft View as Detail Mesh (and wireframe)
             glObjects.HiddenIndices = HiddenIndexSet();
             glObjects.LightShares = gameLighting && !gameIsBf1942 ? StaticLightShares(ld) : null;
+            glObjects.IllumFor = IllumFor;
             glObjects.Draw(gl, objProg, uMvpO, uModelO, uColorO, uUseTexO, uAlphaTestO, uTintO,
                            cam.ViewProjection, multi, selected, new Vector3(1.5f, 1.4f, 0.4f), LockedIndices());
 
@@ -10157,7 +10384,7 @@ void OnRender(double dt)
     imgui.Render();   // editor panels, drawn over the 3D viewport
     // --shot <file.png>: write the finished frame (viewport and panels) to a file a few seconds after the editor is
     // up, for checking a window's layout without a person at the screen. A screen capture of a GPU window is black.
-    if (shotPath is not null && steadyLogged && ++shotFrames == 240) SaveFramePng(shotPath);
+    if (shotPath is not null && steadyLogged && (!args.Contains("--bake-rl-objects") || shotBakeDone) && ++shotFrames == 240) SaveFramePng(shotPath);
 }
 
 // ===========================================================================
@@ -11232,10 +11459,23 @@ void Inspector()
             Theme.Tip(Loc.T("This object's .rs lives in the shared archives, so changing it would change the object on\nEVERY map on this install. Its baked lightmap is level-local though - and on a dark object\nlike the sewers that lightmap IS why it is dark - so the brightness below lifts that instead."));
         ImGui.SetNextItemWidth(-110f);
         SldF(Loc.TL("Brightness in shade"), ref brightenLevel, 0f, 1f, "%.2f");
-        Theme.Tip(Loc.T("The game multiplies every surface by the light reaching it, so this object goes dark\nwhere the sun does not reach. This raises `selfillum`, the engine's floor under that\nshading. 0 leaves it alone; 1 renders it at its texture's own brightness everywhere."));
+        Theme.Tip(Loc.T("The game multiplies every surface by the light reaching it, so this object goes dark\nwhere the sun does not reach. This raises `selfillum`, the engine's floor under that\nshading. 0 leaves it alone; 1 renders it at its texture's own brightness everywhere.\nThe selected object shows this level in the viewport as you drag."));
+        // Preview: the selected objects are drawn at the slider's level while this panel shows.
+        illumPreviewFrame = renderedFrames;
+        illumPreviewKind.Clear();
+        illumPreviewKind[selected] = selShaders.Count > 0 ? 1 : 2;
+        foreach (var mi in multi)
+            if (mi >= 0 && mi < so.Objects.Count && mi != selected)
+                illumPreviewKind[mi] = ShadersForTemplate(so.Objects[mi].Template).Count > 0 ? 1 : LightmapsForObject(so.Objects[mi]).Count > 0 ? 2 : 0;
         if (ImGui.Button(Loc.TL("Brighten this object")))
             BrightenSelectedObject();
         Theme.Tip(Loc.T("Applies the brightness above to this object's own shader(s), and to anything else selected.\nSave writes them. Tools > Brighten Decals does the whole level at once."));
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.TL("Apply and save")))
+        {
+            if (BrightenSelectedObject()) DoSave();
+        }
+        Theme.Tip(Loc.T("Applies the brightness to the selected object(s) and saves the level - the same save as Ctrl+S."));
         ImGui.SameLine();
         if (ImGui.Button(Loc.TL("All decals..."))) OpenBrightenDialog();
     }
@@ -11826,6 +12066,17 @@ List<string> ShadersForTemplate(string template)
 }
 
 // Brighten just these shaders, at the current setting. Shared by the dialog's Apply and the inspector's button.
+// What the viewport draws for an object's brightness (GlObjects.IllumFor): the Appearance slider on the selected objects
+// while the panel shows, else whatever was applied this session.
+(float, int) IllumFor(int objIndex, string template)
+{
+    if (illumPreviewFrame >= renderedFrames - 1 && illumPreviewKind.TryGetValue(objIndex, out int kind) && kind > 0)
+        return (brightenLevel, kind);
+    if (illumAppliedTpl.TryGetValue(template, out float t)) return (t, 1);
+    if (so is not null && objIndex >= 0 && objIndex < so.Objects.Count && illumAppliedLm.TryGetValue(so.Objects[objIndex].Id, out float f)) return (f, 2);
+    return (0f, 0);
+}
+
 void BrightenShaders(IEnumerable<string> rels, out int done, out int missed)
 {
     done = 0; missed = 0;
@@ -11889,9 +12140,9 @@ List<string> LightmapsForObject(StaticObject o)
 // the level DOES own for such an object is its baked lightmap, and that is what makes it dark in the first place:
 // the sewers ship a 1024x1024 lightmap of solid zero, so the engine has only renderer.LMambientColor to light them
 // with. Raising that lightmap's floor brightens the object in THIS map and nowhere else.
-void BrightenSelectedObject()
+bool BrightenSelectedObject()
 {
-    if (so is null || selected < 0 || selected >= so.Objects.Count) return;
+    if (so is null || selected < 0 || selected >= so.Objects.Count) return false;
     // Every selected object, not just the primary - brightening one sign of a row of six is rarely what you meant.
     var picked = new List<StaticObject> { so.Objects[selected] };
     foreach (var i in multi) if (i >= 0 && i < so.Objects.Count && i != selected) picked.Add(so.Objects[i]);
@@ -11900,6 +12151,9 @@ void BrightenSelectedObject()
                      .SelectMany(ShadersForTemplate).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     int shaders = 0, missed = 0;
     if (rels.Count > 0) BrightenShaders(rels, out shaders, out missed);
+    if (shaders > 0)
+        foreach (var t in picked.Select(p => p.Template).Distinct(StringComparer.OrdinalIgnoreCase))
+            if (ShadersForTemplate(t).Count > 0) illumAppliedTpl[t] = brightenLevel;
 
     // Lightmaps for the ones with no level-local shader.
     int lifted = 0, flat = 0;
@@ -11915,13 +12169,14 @@ void BrightenSelectedObject()
             if (outBytes is null) { flat++; continue; }
             QueueLevelFile(rel, outBytes);
             lifted++;
+            illumAppliedLm[o2.Id] = brightenLevel;
         }
     }
 
     if (shaders == 0 && lifted == 0)
     {
         Toast(Loc.T("Nothing to brighten here: this object's shader belongs to the shared archives and the level stores no lightmap for it."));
-        return;
+        return false;
     }
     Console.WriteLine($"Brighten: {shaders} shader(s) at selfillum {brightenLevel:0.##}, {lifted} lightmap(s) lifted to a floor of {floor}"
                       + (missed > 0 ? $"; {missed} could not be read" : "") + (flat > 0 ? $"; {flat} were not 8-bit lightmaps" : "") + ".");
@@ -11930,6 +12185,7 @@ void BrightenSelectedObject()
         : shaders > 0
             ? string.Format(Loc.T("Brightened {0} shader(s). Save writes them into the level."), shaders)
             : string.Format(Loc.T("Lifted {0} lightmap(s) - this object's shader is shared, so its lightmap is the lever. Save writes them."), lifted));
+    return true;
 }
 
 void ApplyDecalBrightness()
@@ -12046,6 +12302,59 @@ int SelectLightsWhere(Func<PointLight, bool> want)
     return n;
 }
 
+// A light at every fitting modelled inside a placed object (LightFixtures): each bulb of BfVietnam's sewer light mesh,
+// and the like. Each light sits LightFixtures.OutwardOffset out from its fitting, away from the wall it hangs on.
+// Fittings below the terrain become tunnel lights. Returns how many were added; a fitting that already has a light
+// within half a metre is skipped, so pressing twice adds nothing. A light still exactly at a fitting's middle (placed
+// before the offset existed) is moved out instead.
+int AddLightsAtFittings(out int moved)
+{
+    moved = 0;
+    if (so is null || meshLib is null) return 0;
+    var cache = new Dictionary<string, List<RefractorForge.Render.LightFixtures.Fitting>>(StringComparer.OrdinalIgnoreCase);
+    int n = 0; moved = 0;
+    Vector3 P(PointLight x) => new(x.Position.X, x.Position.Y, x.Position.Z);
+    foreach (var o in so.Objects)
+    {
+        if (!cache.TryGetValue(o.Template, out var local))
+        {
+            try { local = RefractorForge.Render.LightFixtures.Find(meshLib, o.Template); }
+            catch { local = new List<RefractorForge.Render.LightFixtures.Fitting>(); }
+            cache[o.Template] = local;
+        }
+        if (local.Count == 0) continue;
+        var world = LevelScene.MeshWorld(o);
+        foreach (var f in local)
+        {
+            var centre = Vector3.Transform(f.Centre, world);
+            var dirW = Vector3.TransformNormal(f.Outward, world);
+            var w = dirW.LengthSquared() > 1e-8f ? centre + Vector3.Normalize(dirW) * RefractorForge.Render.LightFixtures.OutwardOffset : centre;
+            if (args.Contains("--add-fittings")) Console.WriteLine($"  fitting {o.Template} local ({f.Centre.X:0.00}, {f.Centre.Y:0.00}, {f.Centre.Z:0.00}) out ({f.Outward.X:0.00}, {f.Outward.Y:0.00}, {f.Outward.Z:0.00}) -> world ({w.X:0.00}, {w.Y:0.00}, {w.Z:0.00})");
+            var old = lightRig.Lights.FirstOrDefault(x => Vector3.Distance(P(x), centre) < 0.02f);
+            if (old is not null && Vector3.Distance(centre, w) > 0.02f) { old.Position = new Vec3(w.X, w.Y, w.Z); moved++; continue; }
+            if (lightRig.Lights.Any(x => Vector3.Distance(P(x), w) < 0.5f)) continue;
+            AddNightLight(w, onGround: false);
+            var l = lightRig.Lights[^1];
+            if (!gameIsBf1942 && heightmap is not null && w.Y < GroundUnder(w.X, w.Z)) { l.Underground = true; l.OnGround = false; }
+            n++;
+        }
+    }
+
+    if (n > 0 || moved > 0)
+        Console.WriteLine($"Lights at fittings: {n} added, {lightRig.Lights.Skip(lightRig.Lights.Count - n).Count(x => x.Underground)} underground, {moved} moved out ({string.Join(", ", cache.Where(kv => kv.Value.Count > 0).Select(kv => kv.Key + " x" + kv.Value.Count + ", " + kv.Value.Count(f => f.Outward == Vector3.Zero) + " with no wall"))}).");
+    return n;
+}
+
+// A tunnel light, exactly at a point (the camera, inside the tunnel).
+void AddUndergroundLight(Vector3 at)
+{
+    AddNightLight(at, onGround: false);
+    var l = lightRig.Lights[^1];
+    l.Underground = true; l.OnGround = false;
+    if (heightmap is not null && at.Y >= GroundUnder(at.X, at.Z))
+        Toast(Loc.T("The camera is above the terrain here - fly into the tunnel first, or lower the light with its depth slider."));
+}
+
 void AddNightLight(Vector3 at, bool onGround)
 {
     var preset = RefractorForge.Formats.Terrain.LightPreset.All[Math.Clamp(nightPresetIdx, 0, RefractorForge.Formats.Terrain.LightPreset.All.Count - 1)];
@@ -12080,8 +12389,24 @@ Texture2D? RlGroundSource()
 {
     if (atlasCpu is null) return null;
     var kept = PreBakeGround();
-    if (kept is not null && kept.Width == atlasCpu.Width && kept.Height == atlasCpu.Height) return kept;
+    // A bake saves the tiles larger, so after a reload the copy is SMALLER than the ground: scale the copy up. Never
+    // fall back to the ground as it is - it carries every earlier bake, and each bake used to darken it again.
+    if (kept is not null)
+    {
+        var src = RefractorForge.Render.GroundLightBake.ScaledTo(kept, atlasCpu.Width, atlasCpu.Height);
+        Console.WriteLine($"   Ground: the copy kept before the first bake ({kept.Width}x{kept.Height}{(ReferenceEquals(src, kept) ? "" : $", scaled to {src.Width}x{src.Height}")}), mean {MeanLuma(src):0.0} - the current ground is {MeanLuma(atlasCpu):0.0}.");
+        return src;
+    }
+    Console.WriteLine("   Ground: no copy kept yet - the current ground, with any older bakes' records taken back out.");
     return RefractorForge.Render.GroundLightBake.Unbaked(atlasCpu, CurrentGroundMerge(), CurrentPoolMerge());
+}
+
+// Mean brightness, 0..255, of every 61st texel - a log line's worth, not a measurement.
+static double MeanLuma(Texture2D t)
+{
+    double sum = 0; long n = 0;
+    for (long i = 0; i < (long)t.Width * t.Height; i += 61) { long o = i * 4; sum += 0.2126 * t.Rgba[o] + 0.7152 * t.Rgba[o + 1] + 0.0722 * t.Rgba[o + 2]; n++; }
+    return n == 0 ? 0 : sum / n;
 }
 
 // Keep that ground beside the level, once, as the copy every later bake starts from and Revert restores.
@@ -12170,8 +12495,15 @@ RefractorForge.Render.LightTracer.Budget RlObjectBudget() => lmQuality switch
 {
     0 => new RefractorForge.Render.LightTracer.Budget(4, 16, 1),
     1 => new RefractorForge.Render.LightTracer.Budget(8, 32, 2),
-    _ => new RefractorForge.Render.LightTracer.Budget(16, 64, 2),
+    2 => new RefractorForge.Render.LightTracer.Budget(16, 64, 2),
+    // Ultra: twice High's sun and sky rays and a third bounce - smoother penumbras, less noise in shade and in rooms
+    // lit by bounced lamp light. (It is the same tier number as the classic bake's Ultra, which this bake never read.)
+    _ => new RefractorForge.Render.LightTracer.Budget(32, 128, 3),
 };
+
+// Sub-samples per texel axis and shadow rays per lamp for the traced bake: High's 3 x 3 and 2, Ultra's 4 x 4 and 4.
+int RlSubSamples() => lmQuality >= 3 ? 4 : lmBakeSamples;
+int RlLampSamples() => lmQuality >= 3 ? 4 : 2;
 
 // The tile size that holds what the ground picture holds: the editor's ground is at least 2048 across, and a level
 // that ships 256 px tiles on a 4x4 grid would throw half of a bake's detail away on the way back out.
@@ -12219,7 +12551,10 @@ void BakeRealisticLighting()
     // the faster size.
     int size = Math.Clamp(atlasCpu?.Width ?? 2048, 1024, lmQuality == 0 ? 4096 : 8192);
     var target = ground is null ? null : new Texture2D(ground.Width, ground.Height, new byte[ground.Rgba.Length]);
-    var budget = lmQuality == 0 ? new RefractorForge.Render.LightTracer.Budget(4, 24, 1) : new RefractorForge.Render.LightTracer.Budget(8, 48, 2);
+    var budget = lmQuality == 0 ? new RefractorForge.Render.LightTracer.Budget(4, 24, 1)
+               : lmQuality >= 3 ? new RefractorForge.Render.LightTracer.Budget(16, 96, 3)
+               : new RefractorForge.Render.LightTracer.Budget(8, 48, 2);
+    int groundLampSamples = lmQuality >= 3 ? 8 : 4;
     var scene = built.Scene; var floor = gameIsBf1942 ? Vector3.Zero : fit.Colours.LmAmbient;   // BF1942 has no floor under its lightmaps
     rlDone = 0; rlTotal = 1; rlBaking = true; rlStarted = appClock;
     rlCancel = new System.Threading.CancellationTokenSource();
@@ -12233,9 +12568,10 @@ void BakeRealisticLighting()
             if (res is null || token.IsCancellationRequested) return;
             if (target is not null && ground is not null)
                 RefractorForge.Render.GroundLightBake.Apply(target, ground, res, day, hmRef, cfgRef, 1f,
-                    rigSnap is null ? null : new RefractorForge.Render.GroundLightBake.Lamps(scene, rigSnap, stride, 4), floor, token);
+                    rigSnap is null ? null : new RefractorForge.Render.GroundLightBake.Lamps(scene, rigSnap, stride, groundLampSamples), floor, token);
             if (token.IsCancellationRequested) return;
             rlLitGround = target; rlGround = res;
+            if (target is not null) Console.WriteLine($"   Ground baked: mean {MeanLuma(target):0.0} (it started from {MeanLuma(ground!):0.0}).");
         }
         catch (OperationCanceledException) { }
     }, token);
@@ -12621,7 +12957,7 @@ long TraceParamSigOf(RefractorForge.Render.LiveTraceKernel.Params p)
     var hc = new HashCode();
     hc.Add(p.InvViewProj); hc.Add(p.CamPos); hc.Add(p.Width); hc.Add(p.Height); hc.Add(p.ToSun); hc.Add(p.SunIrradiance);
     hc.Add(p.SunTanHalf); hc.Add(p.SkyZenith); hc.Add(p.SkyHorizon); hc.Add(p.GroundRadiance); hc.Add(p.Exposure);
-    hc.Add(p.Gamma); hc.Add(p.BounceGain); hc.Add(p.Bounces);
+    hc.Add(p.Gamma); hc.Add(p.BounceGain); hc.Add(p.Bounces); hc.Add(p.LampBounce);
     foreach (var l in p.Lamps) hc.Add(l);
     return hc.ToHashCode();
 }
@@ -12912,12 +13248,20 @@ void RealLightWindow()
     if (ImGui.CollapsingHeader(Loc.TL("Bake - traced (realistic)") + "###lgt_bake", ImGuiTreeNodeFlags.DefaultOpen))
     {
         {
-            int q = Math.Min(lmQuality, 2);
-            string[] names = { Loc.T("Draft - fast, coarse"), Loc.T("Good"), Loc.T("High - final") };
+            int q = Math.Min(lmQuality, 3);
+            string[] names = { Loc.T("Draft - fast, coarse"), Loc.T("Good"), Loc.T("High - final"), Loc.T("Ultra - slowest, smoothest") };
             if (Cbo(Loc.TL("Quality"), ref q, names, names.Length)) { lmQuality = q; ApplyLightmapQuality(); }
-            Theme.Tip(Loc.T("Lightmap size and rays per texel. Draft is for checking the light on the whole map quickly;\nHigh is the final bake and takes far longer."));
+            Theme.Tip(Loc.T("Lightmap size and rays per texel. Draft is for checking the light on the whole map quickly;\nHigh is the final bake. Ultra traces twice High's rays, a third bounce and 4 x 4 samples a texel:\nsmoother soft shadows and less noise in shade and lamp-lit rooms, several times High's time."));
         }
         ImGui.BeginDisabled(busy);
+        ImGui.Checkbox(Loc.TL("Use the graphics card"), ref rlUseGpu);
+        {
+            float mb = lightRig.LightmapBudgetMB;
+            ImGui.SetNextItemWidth(180f * uiScale);
+            if (InF(Loc.TL("Lightmap budget (MB)"), ref mb, 25f, 100f, "%.0f")) lightRig.LightmapBudgetMB = Math.Clamp(mb, 25f, 1500f);
+            Theme.Tip(Loc.T("How much lightmap colour this level may carry, in MB of 24-bit .tga files: past it the largest maps are halved\nuntil they fit. The stock game runs out of room near 2 GB of memory - al_vietnas crashed at 500 MB and loaded at\n400. With the .mem4gb patch on BfVietnam.exe it can use 4 GB, so more fits: raise it a step at a time and load\nthe level twice to be sure. Higher = sharper; lower = smaller. Saved with this level's lights."));
+        }
+        Theme.Tip(Loc.T("Trace the object lightmaps' rays on a dedicated graphics card with hardware ray tracing (an RTX card) -\nabout fifteen times faster. Every bake first checks the card against the CPU on the level itself and\nuses the CPU if they differ; an integrated GPU is never used. Off: the CPU traces them, as before."));
         if (ImGui.Button(Loc.TL("Bake realistic lighting"), new Vector2(260f * uiScale, 0f))) BakeRealisticLighting();
         ImGui.SameLine();
         if (ImGui.Button(Loc.TL("Object lightmaps only##rl")))
@@ -12937,6 +13281,7 @@ void RealLightWindow()
             ? Loc.T("Draw the level with the game's own formula: a lightmapped object as its texture x 2 x the lightmap,\neverything else by the level's sun and its two ambients, the ground exactly as baked.\nOff is the editor's always-readable light.")
             : Loc.T("Draw the level with the game's own formula: its sun, its second light from the opposite side,\nits ambient, the lightmaps and the ground exactly as baked. Off is the editor's always-readable light."));
         if (rlSummary.Length > 0) { ImGui.Spacing(); Theme.Muted(rlSummary); }
+        if (rlGpuNote.Length > 0) Theme.Muted(rlGpuNote);
     }
 
     // ---- the classic bakes -------------------------------------------------------------------------------------
@@ -13051,14 +13396,27 @@ void LightingLampsSection()
     if (ImGui.Button(nightPlacing ? Loc.TL("Click the ground... (Esc)") : Loc.TL("Place on click")))
         nightPlacing = !nightPlacing;
     Theme.Tip(Loc.T("Then click the ground where the lamp stands; it goes in at the preset's height.\nHold Shift to keep placing."));
+    if (!gameIsBf1942)
+    {
+        ImGui.Checkbox(Loc.TL("Place underground (tunnels)"), ref lightsUnderground);
+        Theme.Tip(Loc.T("BfVietnam tunnels: \"Add at camera\" puts the new light exactly where the camera is - fly into the\ntunnel first - and marks it underground, so its height is a depth below the surface and it lights the\ntunnel's objects, not the terrain above. \"Place on click\" always lands on the terrain."));
+    }
     ImGui.SameLine();
     if (ImGui.Button(Loc.TL("Add at camera")) && heightmap is not null)
-        AddNightLight(new Vector3(cam.Position.X, 0f, cam.Position.Z), true);
+    {
+        // Underground: exactly where the camera is - fly into the tunnel, then press. A light dropped onto the
+        // terrain could never reach a tunnel under it.
+        if (lightsUnderground) AddUndergroundLight(cam.Position);
+        else AddNightLight(new Vector3(cam.Position.X, 0f, cam.Position.Z), true);
+    }
     ImGui.SameLine();
     if (ImGui.Button(Loc.TL("Under lamp objects")) && so is not null)
     {
         var lamps = so.Objects.Where(o => RefractorForge.Formats.Con.LightPool.LooksLikeLamp(o.Template)).ToList();
-        if (lamps.Count == 0) Toast(Loc.T("No lamp-like objects found in this level."));
+        int fittings = AddLightsAtFittings(out int fitMoved);
+        if (lamps.Count == 0 && fittings == 0 && fitMoved > 0) Toast(string.Format(Loc.T("{0} light(s) at light fittings moved out of the wall."), fitMoved));
+        else if (lamps.Count == 0 && fittings == 0) Toast(Loc.T("No lamp-like objects found in this level."));
+        else if (lamps.Count == 0) Toast(string.Format(Loc.T("{0} light(s) added at the light fittings inside objects."), fittings));
         else
         {
             int n = 0;
@@ -13082,10 +13440,11 @@ void LightingLampsSection()
                 if (lightRig.Lights.Any(x => RefractorForge.Formats.Con.LightPool.LightBelongsTo(o.Template, o.Position, o.Rotation, x.Position, o.Scale ?? 1f))) continue;
                 AddNightLight(at, onGround: !measured); n++;
             }
-            Toast(string.Format(Loc.T("{0} light(s) added under lamp objects."), n));
+            Toast(fittings > 0 ? string.Format(Loc.T("{0} light(s) added under lamp objects and {1} at the light fittings inside objects."), n, fittings)
+                               : string.Format(Loc.T("{0} light(s) added under lamp objects."), n));
         }
     }
-    Theme.Tip(Loc.T("Every placed object whose name reads as a lamp (lamp, light, lantern, torch, candle, bulb,\nstreetlight) gets a light of the chosen preset at its position."));
+    Theme.Tip(Loc.T("Every placed object whose name reads as a lamp (lamp, light, lantern, torch, candle, bulb,\nstreetlight) gets a light of the chosen preset at its position. So does every light fitting modelled\ninside a bigger object - each bulb of a sewer's light mesh, for one - with the ones under the terrain\nmarked as tunnel lights. Safe to press twice: a fitting that already has a light is skipped."));
     ImGui.SameLine();
     if (ImGui.Button(Loc.TL("Snap to bulbs")) && so is not null)
     {
@@ -13094,6 +13453,15 @@ void LightingLampsSection()
                     : Loc.T("Every lamp light is already in its bulb."));
     }
     Theme.Tip(Loc.T("Moves each light standing on a lamp into that lamp's bulb, turned the way the lamp faces.\nFor lights placed before the bulb was measured, which sit over the middle of the lamp\ninstead of in its head. Lamps with no measured bulb are left as they are."));
+
+    {
+        // How much of the lamps' light bounces off the walls in the traced bake and view. In a closed space (the sewer)
+        // full bounce made the lamps about 60% brighter after a bake than the editor's direct-light preview showed.
+        float lb = lightRig.LampBounce * 100f;
+        ImGui.SetNextItemWidth(180f * uiScale);
+        if (SldF(Loc.TL("Lamp bounce (%)"), ref lb, 0f, 100f, "%.0f")) lightRig.LampBounce = Math.Clamp(lb / 100f, 0f, 1f);
+        Theme.Tip(Loc.T("How much of the placed lamps' light bounces off walls and floors in the traced bake (and the traced view).\n100% is physical: in a closed space like a sewer the walls pass the light on, and it ends up about\n60% brighter than the lamps alone - brighter than the lamp preview shows before a bake. 0% bakes only the\nlamps' direct light, as the preview shows it. The sun's and sky's bounce are not affected. Saved with the lights."));
+    }
 
     if (lightRig.Lights.Count > 0)
     {
@@ -13163,6 +13531,7 @@ void LightingLampsSection()
     {
         var l = lightRig.Lights[selLight];
         ImGui.PushID(selLight);
+        if (scrollToSelLight) { scrollToSelLight = false; ImGui.SetScrollHereY(0.05f); }
         // Everything below writes to the WHOLE selection, so a value typed once lands on every lamp picked.
         int selCount = SelectedLights().Count;
         if (selCount > 1)
@@ -13212,11 +13581,48 @@ void LightingLampsSection()
         Theme.Tip(Loc.T("2 is inverse-square, physically right and quite tight. Lower spreads the pool out."));
         float ground = GroundUnder(l.Position.X, l.Position.Z);
         float above = l.Position.Y - ground;
+        if (!gameIsBf1942)
+        {
+            bool ug = l.Underground;
+            if (ImGui.Checkbox(Loc.TL("Underground (tunnel)"), ref ug))
+                ForSelectedLights(x =>
+                {
+                    x.Underground = ug;
+                    // A tunnel light lights the tunnel's objects; the terrain above it would only be lit from below.
+                    // Moving it back up puts it at the preset height above the surface.
+                    if (ug) { x.OnGround = false; if (x.Position.Y >= GroundUnder(x.Position.X, x.Position.Z)) x.Position = new Vec3(x.Position.X, GroundUnder(x.Position.X, x.Position.Z) - 4f, x.Position.Z); }
+                    else if (x.Position.Y < GroundUnder(x.Position.X, x.Position.Z)) x.Position = new Vec3(x.Position.X, GroundUnder(x.Position.X, x.Position.Z) + 4f, x.Position.Z);
+                });
+            Theme.Tip(Loc.T("For a light inside a BfVietnam tunnel. Its height becomes a depth below the terrain surface, and it\nlights the tunnel's objects but not the ground above. Shift-drag the marker moves it up and down."));
+        }
         ImGui.SetNextItemWidth(180f * uiScale);
+        if (l.Underground && !gameIsBf1942)
+        {
+            // Depth below each light's own surface, as the height above is for an ordinary lamp.
+            float depth = -above;
+            if (SldF(Loc.TL("Depth below the surface (m)"), ref depth, 0f, 80f, "%.1f"))
+                ForSelectedLights(x => x.Position = new Vec3(x.Position.X, GroundUnder(x.Position.X, x.Position.Z) - depth, x.Position.Z));
+        }
         // Height is set as a height ABOVE EACH LIGHT'S OWN GROUND, not as one world Y: lamps on a slope should
         // stay at the same height above the road, not all sink to the level of whichever one is selected.
-        if (SldF(Loc.TL("Height above ground (m)"), ref above, 0f, 40f, "%.1f"))
+        else if (SldF(Loc.TL("Height above ground (m)"), ref above, 0f, 40f, "%.1f"))
             ForSelectedLights(x => x.Position = new Vec3(x.Position.X, GroundUnder(x.Position.X, x.Position.Z) + above, x.Position.Z));
+        // The exact position, typed - for when a drag is not precise enough. World metres, the same frame as the
+        // status bar's "Cam" readout. With several lights selected the typed light goes to the value and the rest move
+        // by the same amount, so a row of lamps keeps its spacing instead of collapsing onto one point.
+        {
+            float px = l.Position.X, py = l.Position.Y, pz = l.Position.Z;
+            Vector3 d = Vector3.Zero;
+            ImGui.SetNextItemWidth(180f * uiScale);
+            if (InF(Loc.TL("X - east (m)"), ref px, 0.05f, 1f, "%.2f")) d.X = px - l.Position.X;
+            ImGui.SetNextItemWidth(180f * uiScale);
+            if (InF(Loc.TL("Y - height (m)"), ref py, 0.05f, 1f, "%.2f")) d.Y = py - l.Position.Y;
+            ImGui.SetNextItemWidth(180f * uiScale);
+            if (InF(Loc.TL("Z - north (m)"), ref pz, 0.05f, 1f, "%.2f")) d.Z = pz - l.Position.Z;
+            if (d != Vector3.Zero && float.IsFinite(d.X + d.Y + d.Z))
+                ForSelectedLights(x => x.Position = new Vec3(x.Position.X + d.X, x.Position.Y + d.Y, x.Position.Z + d.Z));
+            Theme.Tip(Loc.T("The light's exact position in world metres - the same numbers as \"Cam\" in the status bar, so you\ncan fly to a spot and copy them. Type a value or use - / + (0.05 m; hold Ctrl for 1 m). With several lights\nselected they all move by the same amount."));
+        }
         ImGui.SetNextItemWidth(180f * uiScale);
         if (SldF(Loc.TL("Shadow softness (m)"), ref src, 0f, 3f, "%.2f")) ForSelectedLights(x => x.SourceSize = src);
         Theme.Tip(Loc.T("The size of the bulb or fixture. It is what gives a shadow a soft edge that widens with\ndistance - 0 is razor-sharp, 0.3 a bulb, 1 a big fixture or a fire."));
@@ -13745,7 +14151,20 @@ void LmReadyPoll()
     {
         lmReadyApply = null;
         if (apply.IsFaulted) { lmReadyStatus = Loc.T("Lightmap patch failed: ") + apply.Exception?.GetBaseException().Message; Toast(lmReadyStatus); }
-        else { var (o, p, f, c) = apply.Result; FinishLmReadyApply(o, p, f, c); }
+        else
+        {
+            var (o, p, f, c) = apply.Result;
+            // test: --lmready-rerun <dir> writes the copies' scripts this run produced (nothing is saved).
+            if (Array.IndexOf(Environment.GetCommandLineArgs(), "--lmready-rerun") is int lri and >= 0 && lri + 1 < Environment.GetCommandLineArgs().Length)
+            {
+                string dir = Environment.GetCommandLineArgs()[lri + 1];
+                Directory.CreateDirectory(dir);
+                foreach (var (rel, bytes) in o.Files.Where(x => x.RelPath.EndsWith(".con", StringComparison.OrdinalIgnoreCase)))
+                    File.WriteAllBytes(Path.Combine(dir, Path.GetFileName(rel)), bytes);
+                Console.WriteLine($"--lmready-rerun: {o.Files.Count} file(s), {o.Placed.Count} placed type(s), {o.Skipped.Count} skipped; scripts in {dir}.");
+            }
+            FinishLmReadyApply(o, p, f, c);
+        }
     }
 }
 
@@ -15169,6 +15588,7 @@ void UploadPlacedLights(uint prog)
     var near = lightRig.Lights.Count == 0 || (prog == terrainProg && !groundLightsLive)
         ? new List<PointLight>()
         : lightRig.Nearest(cam.Position.X, cam.Position.Y, cam.Position.Z, MaxPl);
+    if (prog == terrainProg) near = near.Where(x => !x.Underground).ToList();   // a tunnel light is under the terrain, not on it
 
     gl.Uniform1(loc[0], near.Count);
     for (int i = 0; i < near.Count; i++)
@@ -19475,6 +19895,16 @@ float GroundUnder(float wx, float wz)
 
 // Which light is under the cursor, by the same screen-space handle test the road points use. Lights are drawn
 // as markers rather than geometry, so hit-testing the marker is what matches what the eye is aiming at.
+// Where a mouse ray crosses the level plane at height y; null when it runs (nearly) level or the plane is behind it.
+// Capped at 2 km so a ray grazing the plane cannot fling a light across the map.
+Vector3? RayAtHeight(RefractorForge.Render.Ray r, float y)
+{
+    if (MathF.Abs(r.Dir.Y) < 1e-4f) return null;
+    float t = (y - r.Origin.Y) / r.Dir.Y;
+    if (t <= 0f || t > 2000f) return null;
+    return r.Origin + r.Dir * t;
+}
+
 int PickLight(Vector2 mouse)
 {
     if (!showLightGizmos || lightRig.Lights.Count == 0) return -1;
@@ -22416,7 +22846,7 @@ void LightGizmos()
         float above = wpos.Y - ground;
         var footScr = Gizmo.Project(new Vector3(wpos.X, ground, wpos.Z), vp, fb.X, fb.Y);
         bool reaches = l.Radius >= above;
-        if (!float.IsNaN(footScr.X))
+        if (!float.IsNaN(footScr.X) && !l.Underground)
         {
             // Red when the reach cannot touch the ground: that is always a mistake worth seeing immediately.
             uint stem = ImGui.GetColorU32(reaches

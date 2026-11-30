@@ -278,6 +278,160 @@ public static class DxtEncoder
         BinaryPrimitives.WriteUInt32LittleEndian(dst.AsSpan(o + 4), idx);
     }
 
+    // ---- the careful encoder, for lightmaps ------------------------------------------------------------------------
+    //
+    // A lightmap is the worst case for the range fit above: mostly dark, smooth, and multiplied up by the game (a
+    // lightmap-ready copy draws texture x (lightmap + LMambient)), so an endpoint rounded to 5:6:5 in a dark block shows
+    // as a green or magenta tint and a visible step. Measured on an al_vietnas interior map: mean error 4.5 of 255, 99th
+    // percentile 43, 5.5% of the dark texels tinted. This one refits each block's endpoints by least squares to the
+    // texels that chose them, then tries the 5:6:5 neighbours of each endpoint channel by channel, and keeps whatever
+    // gives the smallest squared error. Several times slower than the range fit; the bake runs it across all cores.
+
+    /// <summary>DXT1 with mipmaps, every block fitted carefully (see above). Opaque only.</summary>
+    public static byte[] EncodeDxt1MippedCareful(Texture2D top)
+    {
+        var plain = EncodeDxt1Mipped(top);                  // header and layout; the blocks are then written again
+        var levels = new List<Texture2D> { top };
+        while (levels[^1].Width > 1 || levels[^1].Height > 1) levels.Add(HalveBox(levels[^1]));
+        int o = 128;
+        foreach (var l in levels) o += EncodeLevelCareful(l, plain, o);
+        return plain;
+    }
+
+    private static int EncodeLevelCareful(Texture2D t, byte[] dst, int at)
+    {
+        int w = t.Width, h = t.Height, bw = Math.Max(1, (w + 3) / 4), bh = Math.Max(1, (h + 3) / 4);
+        var px = t.Rgba;
+        Span<int> r = stackalloc int[16], g = stackalloc int[16], b = stackalloc int[16];
+        int o = at;
+        for (int by = 0; by < bh; by++)
+            for (int bx = 0; bx < bw; bx++)
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    int x = Math.Min(w - 1, bx * 4 + (i & 3)), y = Math.Min(h - 1, by * 4 + (i >> 2));
+                    int p = (y * w + x) * 4;
+                    r[i] = px[p]; g[i] = px[p + 1]; b[i] = px[p + 2];
+                }
+                EncodeBlockCareful(r, g, b, dst, o);
+                o += 8;
+            }
+        return o - at;
+    }
+
+    // The squared error of a block under endpoints (c0, c1), and the indices that give it. c0 > c1 = four colours;
+    // c0 == c1 = one colour (index 0 everywhere).
+    private static int BlockError(ReadOnlySpan<int> r, ReadOnlySpan<int> g, ReadOnlySpan<int> b, ushort c0, ushort c1, out uint idx)
+    {
+        Span<int> pr = stackalloc int[4], pg = stackalloc int[4], pb = stackalloc int[4];
+        From565(c0, out pr[0], out pg[0], out pb[0]);
+        From565(c1, out pr[1], out pg[1], out pb[1]);
+        int n = 2;
+        if (c0 > c1)
+        {
+            pr[2] = (2 * pr[0] + pr[1]) / 3; pg[2] = (2 * pg[0] + pg[1]) / 3; pb[2] = (2 * pb[0] + pb[1]) / 3;
+            pr[3] = (pr[0] + 2 * pr[1]) / 3; pg[3] = (pg[0] + 2 * pg[1]) / 3; pb[3] = (pb[0] + 2 * pb[1]) / 3;
+            n = 4;
+        }
+        else n = 1;
+        idx = 0; int total = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            int best = 0, bestD = int.MaxValue;
+            for (int k = 0; k < n; k++)
+            {
+                int er = r[i] - pr[k], eg = g[i] - pg[k], eb = b[i] - pb[k];
+                int d = er * er + eg * eg + eb * eb;
+                if (d < bestD) { bestD = d; best = k; }
+            }
+            idx |= (uint)best << (2 * i);
+            total += bestD;
+        }
+        return total;
+    }
+
+    private static ushort Pack565(int r5, int g6, int b5) => (ushort)((Math.Clamp(r5, 0, 31) << 11) | (Math.Clamp(g6, 0, 63) << 5) | Math.Clamp(b5, 0, 31));
+
+    private static void EncodeBlockCareful(ReadOnlySpan<int> r, ReadOnlySpan<int> g, ReadOnlySpan<int> b, byte[] dst, int o)
+    {
+        ushort bestC0 = 0, bestC1 = 0; uint bestIdx = 0; int bestErr = int.MaxValue;
+        void Try(ushort a, ushort c, ReadOnlySpan<int> rr, ReadOnlySpan<int> gg, ReadOnlySpan<int> bb)
+        {
+            if (a < c) (a, c) = (c, a);
+            int e = BlockError(rr, gg, bb, a, c, out uint ix);
+            if (e < bestErr) { bestErr = e; bestC0 = a; bestC1 = c; bestIdx = ix; }
+        }
+
+        // 1. The range fit, and the one colour that is the block's mean.
+        int minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0, sr = 0, sg = 0, sb = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            minR = Math.Min(minR, r[i]); maxR = Math.Max(maxR, r[i]); sr += r[i];
+            minG = Math.Min(minG, g[i]); maxG = Math.Max(maxG, g[i]); sg += g[i];
+            minB = Math.Min(minB, b[i]); maxB = Math.Max(maxB, b[i]); sb += b[i];
+        }
+        ushort mean = To565(sr / 16, sg / 16, sb / 16);
+        Try(mean, mean, r, g, b);
+        if (bestErr == 0) { Write(dst, o, bestC0, bestC1, bestIdx); return; }
+        float dr = maxR - minR, dg = maxG - minG, db = maxB - minB;
+        int lo = 0, hi = 0; float loD = float.MaxValue, hiD = float.MinValue;
+        for (int i = 0; i < 16; i++)
+        {
+            float d = (r[i] - minR) * dr + (g[i] - minG) * dg + (b[i] - minB) * db;
+            if (d < loD) { loD = d; lo = i; }
+            if (d > hiD) { hiD = d; hi = i; }
+        }
+        Try(To565(r[hi], g[hi], b[hi]), To565(r[lo], g[lo], b[lo]), r, g, b);
+
+        // 2. Least squares: the endpoints that best fit the texels as they chose them, twice over.
+        for (int iter = 0; iter < 2 && bestC0 != bestC1; iter++)
+        {
+            double A = 0, B = 0, C = 0, x0r = 0, x0g = 0, x0b = 0, x1r = 0, x1g = 0, x1b = 0;
+            for (int i = 0; i < 16; i++)
+            {
+                int k = (int)(bestIdx >> (2 * i)) & 3;
+                double t = k == 0 ? 1.0 : k == 1 ? 0.0 : k == 2 ? 2.0 / 3.0 : 1.0 / 3.0, u = 1 - t;
+                A += t * t; B += t * u; C += u * u;
+                x0r += t * r[i]; x0g += t * g[i]; x0b += t * b[i];
+                x1r += u * r[i]; x1g += u * g[i]; x1b += u * b[i];
+            }
+            double det = A * C - B * B;
+            if (Math.Abs(det) < 1e-6) break;
+            double e0r = (x0r * C - x1r * B) / det, e0g = (x0g * C - x1g * B) / det, e0b = (x0b * C - x1b * B) / det;
+            double e1r = (x1r * A - x0r * B) / det, e1g = (x1g * A - x0g * B) / det, e1b = (x1b * A - x0b * B) / det;
+            int Q(double v, int max) => (int)Math.Clamp(Math.Round(Math.Clamp(v, 0, 255) * max / 255.0), 0, max);
+            Try(Pack565(Q(e0r, 31), Q(e0g, 63), Q(e0b, 31)), Pack565(Q(e1r, 31), Q(e1g, 63), Q(e1b, 31)), r, g, b);
+        }
+
+        // 3. The 5:6:5 neighbours, one channel of one endpoint at a time, while any of them helps.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            bool better = false;
+            for (int ep = 0; ep < 2; ep++)
+                for (int ch = 0; ch < 3; ch++)
+                    for (int s = -1; s <= 1; s += 2)
+                    {
+                        ushort c = ep == 0 ? bestC0 : bestC1;
+                        int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+                        if (ch == 0) r5 += s; else if (ch == 1) g6 += s; else b5 += s;
+                        if (r5 < 0 || r5 > 31 || g6 < 0 || g6 > 63 || b5 < 0 || b5 > 31) continue;
+                        ushort n = Pack565(r5, g6, b5);
+                        int before = bestErr;
+                        if (ep == 0) Try(n, bestC1, r, g, b); else Try(bestC0, n, r, g, b);
+                        if (bestErr < before) better = true;
+                    }
+            if (!better) break;
+        }
+        Write(dst, o, bestC0, bestC1, bestIdx);
+    }
+
+    private static void Write(byte[] dst, int o, ushort c0, ushort c1, uint idx)
+    {
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.AsSpan(o), c0);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.AsSpan(o + 2), c1);
+        BinaryPrimitives.WriteUInt32LittleEndian(dst.AsSpan(o + 4), c0 == c1 ? 0u : idx);
+    }
+
     private static ushort To565(int r, int g, int b) => (ushort)(((r * 31 + 127) / 255 << 11) | ((g * 63 + 127) / 255 << 5) | ((b * 31 + 127) / 255));
 
     private static void From565(ushort c, out int r, out int g, out int b)

@@ -290,8 +290,7 @@ public sealed class LevelScene
         if (objs is null || meshes is null) return tris;
         foreach (var o in objs.Objects)
         {
-            var meshName = meshes.LodGeometryNames(o.Template).FirstOrDefault();
-            if (meshName is null || !meshes.TryGet(meshName, out var m)) continue;
+            if (!meshes.TryGetSceneMesh(o.Template, out var m)) continue;
             var world = MeshWorld(o);
             var pos = m.Positions;
             foreach (var part in m.Parts)
@@ -335,8 +334,7 @@ public sealed class LevelScene
 
         foreach (var o in objs.Objects)
         {
-            var meshName = meshes.LodGeometryNames(o.Template).FirstOrDefault();
-            if (meshName is null || !meshes.TryGet(meshName, out var m)) continue;
+            if (!meshes.TryGetSceneMesh(o.Template, out var m)) continue;
             var world = MeshWorld(o);
             var pos = m.Positions;
             foreach (var part in m.Parts)

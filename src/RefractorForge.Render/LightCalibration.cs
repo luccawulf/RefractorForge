@@ -164,6 +164,23 @@ public static class LightCalibration
     /// <summary>The channel weights the two coloured lightmap kinds write a level with.</summary>
     public static readonly Vector3 ColourWeights = new(1f, 0.5f, 0.75f);
 
+    /// <summary>The lightmap of <paramref name="kind"/> as a picture, before it is written to a file.</summary>
+    public static Texture2D? LightmapTexture(LightmapKind kind)
+    {
+        if (kind == LightmapKind.None) return null;
+        var grey = LightmapValues();
+        if (kind is LightmapKind.Uniform or LightmapKind.Uniform24) Array.Fill(grey, (byte)128);
+        var rgba = new byte[LmSide * LmSide * 4];
+        for (int i = 0; i < grey.Length; i++)
+        {
+            byte g = grey[i];
+            if (kind is LightmapKind.Rgb24 or LightmapKind.ColourPalette) { rgba[i * 4] = g; rgba[i * 4 + 1] = (byte)(g / 2); rgba[i * 4 + 2] = (byte)(g * 3 / 4); }
+            else { rgba[i * 4] = g; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = g; }
+            rgba[i * 4 + 3] = 255;
+        }
+        return new Texture2D(LmSide, LmSide, rgba);
+    }
+
     public static byte[]? EncodeLightmap(LightmapKind kind)
     {
         if (kind == LightmapKind.None) return null;
@@ -451,6 +468,14 @@ public static class LightCalibration
         /// alone make an object show texture x (lightmap + LMambient), with no need to steer normals or raise the
         /// level's lights?</summary>
         public bool Glow { get; init; }
+        /// <summary>Build the LIGHTMAP FILE level instead: does BfVietnam read an object lightmap from a .dds - and
+        /// which kinds? Six boards drawn as the lightmap-ready copies are (selfillum 1, so a board shows its lightmap and
+        /// nothing else), each carrying the same coloured patches (<see cref="LightmapKind.Rgb24"/>) in a different file:
+        /// A the 24-bit .tga every bake writes (the reference), B a DXT1 .dds with mipmaps, C an uncompressed 32-bit
+        /// .dds with mipmaps, D a DXT1 .dds with no mipmaps, E a DXT5 .dds with mipmaps, F a flat grey .tga AND the
+        /// patterned DXT1 .dds side by side (which one does the game take?). A DXT1 map costs the game an eighth of a
+        /// 24-bit one, so if B loads, the lightmap budget could hold about eight times the texels.</summary>
+        public bool LightmapFiles { get; init; }
         /// <summary>With <see cref="Steer"/>: build the FIFTH level instead - can a lattice of nearly transparent
         /// planes fake a volume of fog or of darkness? (A BF1942 modder's trick: a grid of flat double-sided planes,
         /// each at about 1 % opacity, so a line of sight through the room crosses many and their tints add up with
@@ -581,6 +606,9 @@ public static class LightCalibration
         public string Style { get; init; } = nameof(ShaderStyle.Plain);
         /// <summary>The board's yaw in degrees. At 180 it shows its back, so its columns read right to left.</summary>
         public int Yaw { get; init; }
+        /// <summary>The form its lightmap file is written in (the lightmap-file level): tga, dxt1, argb, dxt1flat, dxt5,
+        /// or both (a flat grey .tga beside a DXT1 .dds).</summary>
+        public string File { get; init; } = "tga";
     }
 
     public sealed record Swatch(float[] Tile, float[] Expected);
@@ -734,6 +762,23 @@ public static class LightCalibration
                                        $"no lightmap; ground {groundLevels[c]}; shadow map {flag}") { Ground = new[] { g, g, g }, ShadowMap = flag },
                     });
                 }
+        }
+        else if (o.LightmapFiles)
+        {
+            boards.Clear();
+            meshes.Add(("rfcal_g1_m1", StandardMeshWriter.LitLayout.Lightmap40, true, false, false, ShaderStyle.Glow));
+            var files = new (string Id, string File, string What)[]
+            {
+                ("A", "tga", "24-bit .tga - the reference every bake writes"),
+                ("B", "dxt1", "DXT1 .dds with mipmaps: the same patches as A?"),
+                ("C", "argb", "uncompressed 32-bit .dds with mipmaps"),
+                ("D", "dxt1flat", "DXT1 .dds, no mipmaps"),
+                ("E", "dxt5", "DXT5 .dds with mipmaps"),
+                ("F", "both", "a flat grey .tga AND the patterned DXT1 .dds: grey = the .tga wins, patches = the .dds"),
+            };
+            for (int i = 0; i < files.Length; i++)
+                boards.Add(new Board(files[i].Id, "rfcal_g1_m1", "40-byte, no tangent frame", nameof(LightmapKind.Rgb24), true,
+                                     boardX[i], bottomY, site.BoardsZ, files[i].What) { Style = nameof(ShaderStyle.Glow), File = files[i].File });
         }
         else if (o.Steer && o.Glow)
         {
@@ -963,8 +1008,20 @@ public static class LightCalibration
         foreach (var b in boards)
         {
             so.Objects.Add(new StaticObject(b.Mesh) { Position = new Vec3(b.X, b.Y, b.Z), Rotation = new Vec3(b.Yaw, 0, 0) });
-            if (EncodeLightmap(Enum.Parse<LightmapKind>(b.Lightmap)) is { } tga)
-                Put($"{lmFolder}/{ObjectLightmaps.FileBase(b.Mesh)}_{b.X}-{b.Y}-{b.Z}.tga", tga);
+            string stem = $"{lmFolder}/{ObjectLightmaps.FileBase(b.Mesh)}_{b.X}-{b.Y}-{b.Z}";
+            if (b.File != "tga" && LightmapTexture(Enum.Parse<LightmapKind>(b.Lightmap)) is { } lt)
+            {
+                Put(stem + ".dds", b.File switch
+                {
+                    "argb" => DdsTexture.EncodeUncompressedMipped(lt),
+                    "dxt1flat" => DxtEncoder.EncodeDxt1Flat(lt),
+                    "dxt5" => DxtEncoder.EncodeDxt5Mipped(lt),
+                    _ => DxtEncoder.EncodeDxt1Mipped(lt),
+                });
+                if (b.File == "both") Put(stem + ".tga", EncodeLightmap(LightmapKind.Uniform24)!);
+            }
+            else if (EncodeLightmap(Enum.Parse<LightmapKind>(b.Lightmap)) is { } tga)
+                Put(stem + ".tga", tga);
         }
         foreach (var ro in realObjects)
         {

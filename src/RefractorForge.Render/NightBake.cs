@@ -248,6 +248,11 @@ public static class NightBake
         float dx = to.X - from.X, dy = to.Y - from.Y, dz = to.Z - from.Z;
         float horiz = MathF.Sqrt(dx * dx + dz * dz);
         if (horiz < 1e-3f) return true;
+        // The terrain is a surface, not a solid. Two points both under it - a BfVietnam tunnel light and the tunnel
+        // wall it lights - are inside a tunnel the terrain does not fill, and marching the heightmap between them
+        // would find "ground above the segment" everywhere and leave every tunnel lamp dark. Only the objects
+        // (the tunnel's own walls) can shadow there.
+        if (GroundAt(hm, cfg, from.X, from.Z) > from.Y + 0.15f && GroundAt(hm, cfg, to.X, to.Z) > to.Y + 0.15f) return true;
         float spacing = cfg.HorizontalSpacing <= 0 ? 1f : cfg.HorizontalSpacing;
         int steps = Math.Clamp((int)MathF.Ceiling(horiz / spacing), 2, 4096);
         for (int i = 1; i < steps; i++)

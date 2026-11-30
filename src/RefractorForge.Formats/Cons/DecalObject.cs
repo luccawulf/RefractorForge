@@ -71,7 +71,7 @@ public static class DecalObject
     public static Built Emit(string levelName, string name, ObjMesh mesh, string textureName, byte[]? ddsBytes,
                              string baseSub = "bf1942", string? textureRef = null, string? soundScript = null,
                              bool soundAutoPlay = true, float maxDrawDistance = 0f, bool additive = false,
-                             float selfIllum = 0f)
+                             float selfIllum = 0f, bool glowTwoSided = true)
     {
         name = Sanitize(name);
         textureName = Sanitize(textureName);
@@ -91,7 +91,7 @@ public static class DecalObject
         // pool of lamplight instead of a picture. See RsWriter.Glow.
         string rs = Mesh.RsWriter.Write(new[] {
             additive
-                ? Mesh.RsWriter.Glow(material, texLine)
+                ? Mesh.RsWriter.Glow(material, texLine, glowTwoSided)
                 : new Mesh.RsWriter.Material(material, texLine, new Vec3(1, 1, 1), AlphaTestRef: 0.5f, TwoSided: true,
                                              SelfIllum: selfIllum > 0f ? new Vec3(selfIllum, selfIllum, selfIllum) : null) });
         files.Add(($"StandardMesh/{name}.rs", crlf.GetBytes(rs)));

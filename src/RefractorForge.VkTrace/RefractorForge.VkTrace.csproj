@@ -17,9 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Compiled from Shaders/trace.comp by tools/compile-vktrace.ps1 (needs the Vulkan SDK's glslangValidator);
-         the .spv is checked in so a build does not need the SDK. -->
+    <!-- Compiled from Shaders/trace.comp and gather.comp by tools/compile-vktrace.ps1 (needs the Vulkan SDK's
+         glslangValidator); the .spv files are checked in so a build does not need the SDK. -->
     <EmbeddedResource Include="Shaders\trace.spv" LogicalName="trace.spv" />
+    <EmbeddedResource Include="Shaders\gather.spv" LogicalName="gather.spv" />
   </ItemGroup>
 
   <ItemGroup>

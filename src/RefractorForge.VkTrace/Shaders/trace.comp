@@ -33,7 +33,7 @@ layout(std140, set = 0, binding = 9) uniform Params
     vec4  uHorizon;
     vec4  uGroundRad;
     vec4  uMisc;        // exposure, gamma, bounce gain, world size
-    ivec4 uFlags;       // has ground picture, samples this frame, first row of this band, -
+    ivec4 uFlags;       // has ground picture, samples this frame, first row of this band, lamp bounce x 1000
     vec4  uLampA[MAXL]; // position, radius
     vec4  uLampB[MAXL]; // colour, intensity
     vec4  uLampC[MAXL]; // spot direction, cos(outer) or -2
@@ -276,7 +276,7 @@ vec3 lightSample(vec3 hp, vec3 n, bool terrain, uint seed)
                 if (uCounts.w > 0)
                 {
                     vec3 lamp = lamps(bp, bn, 0, mixs(ps, uint(depth * 2 + 201)));
-                    if (lamp.x + lamp.y + lamp.z > 0.0) radiance += throughput * fromDisplay(lamp) * (1.0 / PI_F);
+                    if (lamp.x + lamp.y + lamp.z > 0.0) radiance += throughput * fromDisplay(lamp) * (float(uFlags.w) / 1000.0 / PI_F);
                 }
                 vec3 hu, hv;
                 basis(bn, hu, hv);

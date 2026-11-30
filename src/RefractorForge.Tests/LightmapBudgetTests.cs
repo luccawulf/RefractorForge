@@ -39,6 +39,49 @@ public class LightmapBudgetTests
         Assert.Equal(256 >> tight[2].Halvings, LightmapBudget.MinSide);
     }
 
+    /// <summary>A DXT1 map counts like a 24-bit one (the game unpacks it), and
+    /// what is written decodes back to the map (the game reads it so - rf_lmdds, 2026-11-30).</summary>
+    [Fact]
+    public void Dxt1_maps_count_in_full_and_decode_back()
+    {
+        var maps = new[] { Flat(1024, 200, 150, 90), Flat(1024, 90, 150, 200), Flat(256, 200, 150, 90) };
+        long full24 = 2L * 1024 * 1024 * 3 + 256 * 256 * 3;
+        Assert.Contains(LightmapBudget.Fit(maps, full24 / 4), c => c.Halvings > 0);                         // 24-bit: shrunk
+        // DXT1 counts in full: the game unpacks it (al_vietnas at full size, counted as an eighth, crashed on load).
+        Assert.Contains(LightmapBudget.Fit(maps, full24 / 4, LightmapBudget.Dxt1CostPerTexel), c => c.Halvings > 0);
+
+        var dds = DxtEncoder.EncodeDxt1Mipped(maps[2]);
+        var back = DdsTexture.Decode(dds)!;
+        Assert.Equal(256, back.Width);
+        Assert.InRange(back.Rgba[0], 195, 205); Assert.InRange(back.Rgba[1], 145, 155); Assert.InRange(back.Rgba[2], 85, 95);
+        Assert.True(dds.Length < 256 * 256 * 3 / 4, "a DXT1 file with its mipmaps is far smaller than the 24-bit one");
+    }
+
+    /// <summary>The careful DXT1 fit is never worse than the plain one, and on a dark gradient - a lightmap - clearly
+    /// better: 5:6:5 endpoints there are what tint and step a lightmap.</summary>
+    [Fact]
+    public void The_careful_dxt1_fit_beats_the_plain_one_on_a_dark_gradient()
+    {
+        var px = new byte[64 * 64 * 4];
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++)
+            {
+                int o = (y * 64 + x) * 4, v = 8 + x / 3 + y / 5;          // dark, smooth, slightly warm
+                px[o] = (byte)(v + 3); px[o + 1] = (byte)v; px[o + 2] = (byte)Math.Max(0, v - 2); px[o + 3] = 255;
+            }
+        var t = new Texture2D(64, 64, px);
+        double Err(byte[] dds)
+        {
+            var back = DdsTexture.Decode(dds)!; double e = 0;
+            for (int i = 0; i < px.Length; i++) if ((i & 3) != 3) e += Math.Abs(back.Rgba[i] - px[i]);
+            return e / (64 * 64 * 3);
+        }
+        double plain = Err(DxtEncoder.EncodeDxt1Mipped(t)), careful = Err(DxtEncoder.EncodeDxt1MippedCareful(t));
+        Assert.True(careful <= plain, $"careful {careful:0.00} vs plain {plain:0.00}");
+        Assert.True(careful < 1.0, $"careful {careful:0.00}");
+        Assert.Equal(DxtEncoder.EncodeDxt1Mipped(t).Length, DxtEncoder.EncodeDxt1MippedCareful(t).Length);
+    }
+
     [Fact]
     public void Halving_averages_four_texels_and_grey_keeps_brightness()
     {

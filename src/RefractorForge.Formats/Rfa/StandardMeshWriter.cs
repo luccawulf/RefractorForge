@@ -185,7 +185,8 @@ public static class StandardMeshWriter
     /// 371 unwrapped retail meshes say so). Refused for <see cref="LitLayout.Plain32"/>, which has no channel.</param>
     /// <param name="bounds">Six floats, min xyz then max xyz.</param>
     public static byte[] WriteLit(IReadOnlyList<LitSection> sections, LitLayout layout, bool lightmapChannelFilled,
-                                  float[] bounds, byte[]? collisionSection = null)
+                                  float[] bounds, byte[]? collisionSection = null,
+                                  IReadOnlyList<byte[]>? collisionSections = null)
     {
         if (sections.Count == 0) throw new InvalidDataException("No section given to write.");
         if (bounds is not { Length: 6 }) throw new ArgumentException("Bounds are six floats: min xyz, max xyz.", nameof(bounds));
@@ -215,7 +216,10 @@ public static class StandardMeshWriter
         w.Write(new byte[4]);
         for (int i = 0; i < 6; i++) w.Write(bounds[i]);
         w.Write((byte)(lightmapChannelFilled ? 1 : 0));   // qflag
-        if (collisionSection is { Length: > 0 }) { w.Write((uint)1); w.Write((uint)collisionSection.Length); w.Write(collisionSection); }
+        // Every collision section, in order (a building ships one per collision type); one section is the short form.
+        var cols = (collisionSections ?? (collisionSection is null ? Array.Empty<byte[]>() : new[] { collisionSection }))
+                   .Where(c => c is { Length: > 0 }).ToList();
+        if (cols.Count > 0) { w.Write((uint)cols.Count); foreach (var c in cols) { w.Write((uint)c.Length); w.Write(c); } }
         else w.Write((uint)0);
         w.Write((uint)1);                           // numLods
         w.Write((uint)sections.Count);

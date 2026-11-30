@@ -108,7 +108,7 @@ public static class LightTracer
                 if (lamps is not null)
                 {
                     var lamp = LampLight.Display(scene, lamps, hit.Point, hit.Normal, 1, null, Mix(pathSeed, (uint)(depth * 2 + 201)));
-                    if (lamp.X + lamp.Y + lamp.Z > 0f) radiance += throughput * day.FromDisplay(lamp) * (1f / MathF.PI);
+                    if (lamp.X + lamp.Y + lamp.Z > 0f) radiance += throughput * day.FromDisplay(lamp) * (Math.Clamp(lamps.LampBounce, 0f, 1f) / MathF.PI);
                 }
 
                 // And one direction for everything else that surface receives.

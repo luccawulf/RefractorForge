@@ -54,8 +54,7 @@ public static class LightPreview
         {
             var o = objs!.Objects[i];
             worldOf[i] = LevelScene.MeshWorld(o);
-            var name = meshes?.LodGeometryNames(o.Template).FirstOrDefault();
-            if (name is not null && meshes!.TryGet(name, out var m)) meshOf[i] = m;
+            if (meshes is not null && meshes.TryGetSceneMesh(o.Template, out var m)) meshOf[i] = m;
         }
         return new Prepared
         {

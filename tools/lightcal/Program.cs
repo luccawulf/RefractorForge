@@ -66,7 +66,7 @@ if (cmd == "build")
     Directory.CreateDirectory(outDir);
     var dest = Path.Combine(outDir, name + ".rfa");
     if (File.Exists(dest)) File.Delete(dest);
-    bool glow = args.Contains("--glow");
+    bool glow = args.Contains("--glow") || args.Contains("--dds");
     bool fog = args.Contains("--fog");
     bool steer = args.Contains("--steer") || glow || fog;
     LC.Options opts;
@@ -94,10 +94,10 @@ if (cmd == "build")
         var bunker = Mesh("O_Sbunker04_m1"); var bush = Mesh("F_bush11_M1");
         opts = new LC.Options(baseRfa, name, outDir, Full: false, LC.Site.HueUnlit)
         {
-            Steer = true, Glow = true,
+            Steer = true, Glow = true, LightmapFiles = args.Contains("--dds"),
             Sun = new Vector3(0.3f, 0.2f, 0.2f), Back = new Vector3(0.1f, 0.2f, 0.2f),
             Ambient = new Vector3(0.15f, 0.15f, 0.3f), LmAmbient = new Vector3(0.1f, 0.1f, 0.1f),
-            RealMeshes = new[]
+            RealMeshes = args.Contains("--dds") ? Array.Empty<LC.RealMesh>() : new[]
             {
                 new LC.RealMesh("rfcal_bunk_k_m1", bunker, null, LC.ShaderStyle.Glow, false, "a retail 64-byte bunker AS SHIPPED, selfillum 1, flat white", Keep: true),
                 new LC.RealMesh("rfcal_bunk_g_m1", bunker, null, LC.ShaderStyle.Glow, false, "the same bunker rewritten to 40 bytes, its own normals, selfillum 1: one even grey?"),
@@ -208,6 +208,19 @@ if (cmd == "unlight")
         repl[Fwd(e.Name)] = b;
     }
     if (src.Count != lvl.Entries.Count(e => IsTile(Fwd(e.Name)))) { Console.WriteLine($"Tile counts differ ({src.Count} in the source) - stopping."); return; }
+    // --records: the ground's own records go with it, so they describe the ground they sit beside - the editor's
+    // shadow-merge record and the game's shadow bits.
+    if (args.Contains("--records"))
+        foreach (var leaf in new[] { "RF_GroundShadowMerge.tga", "LightmapShadowBits.lsb" })
+        {
+            var se = from.Entries.FirstOrDefault(e => Fwd(e.Name).EndsWith("/Textures/" + leaf, StringComparison.OrdinalIgnoreCase));
+            var le = lvl.Entries.FirstOrDefault(e => Fwd(e.Name).EndsWith("/Textures/" + leaf, StringComparison.OrdinalIgnoreCase));
+            if (se is null || le is null) { Console.WriteLine($"   {leaf}: not in both archives - left as it is."); continue; }
+            var b2 = from.Read(se);
+            if (lvl.Read(le).AsSpan().SequenceEqual(b2)) { Console.WriteLine($"   {leaf}: already identical."); continue; }
+            repl[Fwd(le.Name)] = b2;
+            Console.WriteLine($"   {leaf}: taken from the source ({b2.Length:N0} bytes).");
+        }
     var gone = lvl.Entries.Select(e => Fwd(e.Name))
         .Where(n => n.Contains("/objectlightmaps/", StringComparison.OrdinalIgnoreCase) && n.EndsWith(".tga", StringComparison.OrdinalIgnoreCase)).ToList();
     Console.WriteLine($"{repl.Count} ground tile(s) to replace ({same} already identical), {gone.Count} object lightmap(s) to remove ({gone.Sum(n => (long)lvl.Read(lvl.Entries.First(e => Fwd(e.Name) == n)).Length) / 1048576} MB).");
@@ -220,6 +233,53 @@ if (cmd == "unlight")
     int bad = repl.Count(kv => !check.Read(check.Entries.First(x => RefractorFlatArchive.NameComparer.Equals(Fwd(x.Name), kv.Key))).AsSpan().SequenceEqual(kv.Value));
     int left = check.Entries.Count(e => Fwd(e.Name).Contains("/objectlightmaps/", StringComparison.OrdinalIgnoreCase) && Fwd(e.Name).EndsWith(".tga", StringComparison.OrdinalIgnoreCase));
     Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}); {repl.Count - bad} of {repl.Count} tiles read back identical; {left} object lightmaps left; {new FileInfo(path).Length / 1048576} MB.");
+    return;
+}
+
+if (cmd == "drop")
+{
+    // drop <level.rfa> <regex on the entry path> [--write] : take entries out. A dated backup is made beside the level
+    // first; the repack copies everything else as raw regions.
+    var path = args[1];
+    var lvl = new RefractorFlatArchive(path);
+    var rx = new System.Text.RegularExpressions.Regex(args[2], System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    var gone = lvl.Entries.Select(e => Fwd(e.Name)).Where(n => rx.IsMatch(n)).ToList();
+    foreach (var n in gone.Take(40)) Console.WriteLine("   drop " + n);
+    Console.WriteLine($"{gone.Count} entr(ies) to drop.");
+    if (!args.Contains("--write") || gone.Count == 0) { Console.WriteLine("dry run - add --write"); return; }
+    string bak = path + ".before_drop_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+    File.Copy(path, bak);
+    Console.WriteLine("backup: " + bak);
+    RefractorFlatArchive.RepackToFile(path, lvl, new Dictionary<string, byte[]>(), gone);
+    var check = new RefractorFlatArchive(path);
+    Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}); {check.Entries.Count(e => rx.IsMatch(Fwd(e.Name)))} matching left.");
+    return;
+}
+
+if (cmd == "put")
+{
+    // put <level.rfa> <entry path>=<file> [...] [--write] : replace (or add) entries by their archive path. A dated
+    // backup is made beside the level first, and every entry is read back after the repack.
+    var path = args[1];
+    var lvl = new RefractorFlatArchive(path);
+    var repl = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+    foreach (var a in args.Skip(2).Where(a => a.Contains('=')))
+    {
+        int eq = a.IndexOf('=');
+        string name = a[..eq], file = a[(eq + 1)..];
+        var bytes = File.ReadAllBytes(file);
+        bool has = lvl.Entries.Any(e => RefractorFlatArchive.NameComparer.Equals(Fwd(e.Name), name));
+        Console.WriteLine($"{(has ? "replace" : "ADD")} {name}: {bytes.Length:N0} bytes from {file}");
+        repl[name] = bytes;
+    }
+    if (!args.Contains("--write")) { Console.WriteLine("dry run - add --write"); return; }
+    string bak = path + ".before_put_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+    File.Copy(path, bak);
+    Console.WriteLine("backup: " + bak);
+    RefractorFlatArchive.RepackToFile(path, lvl, repl);
+    var check = new RefractorFlatArchive(path);
+    int bad = repl.Count(kv => !check.Read(check.Entries.First(x => RefractorFlatArchive.NameComparer.Equals(Fwd(x.Name), kv.Key))).AsSpan().SequenceEqual(kv.Value));
+    Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}); {repl.Count - bad} of {repl.Count} read back identical.");
     return;
 }
 
@@ -259,7 +319,7 @@ if (cmd == "grep")
 {
     // grep <folder> <regex> : every .con / .rs line matching, across every .rfa under the folder.
     var rx = new System.Text.RegularExpressions.Regex(args[2], System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    foreach (var file in Directory.EnumerateFiles(args[1], "*.rfa", SearchOption.AllDirectories))
+    foreach (var file in File.Exists(args[1]) ? new[] { args[1] } : Directory.EnumerateFiles(args[1], "*.rfa", SearchOption.AllDirectories))
     {
         RefractorFlatArchive arc;
         try { arc = new RefractorFlatArchive(file); } catch { continue; }
@@ -692,6 +752,99 @@ if (cmd == "shares")
     return;
 }
 
+if (cmd == "dxtq")
+{
+    // dxtq <image.png|tga> [out.png] : how a lightmap survives DXT1 - mean / 99th-percentile / worst texel error, and the
+    // colour (not brightness) error in the dark texels, where a 5:6:5 endpoint shows as a green or magenta tint.
+    var (rgba, w, h) = LoadImage(args[1]);
+    var src = new Texture2D(w, h, rgba);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var back = DdsTexture.Decode(args.Contains("--careful") ? DxtEncoder.EncodeDxt1MippedCareful(src) : DxtEncoder.EncodeDxt1Mipped(src))!;
+    Console.Write($"({sw.Elapsed.TotalMilliseconds:0} ms) ");
+    var errs = new List<int>(); double chromaDark = 0; int nDark = 0; int tinted = 0;
+    for (int i = 0; i < w * h; i++)
+    {
+        int o = i * 4, e = 0;
+        for (int c = 0; c < 3; c++) e = Math.Max(e, Math.Abs(back.Rgba[o + c] - rgba[o + c]));
+        errs.Add(e);
+        int lum = (rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3;
+        if (lum < 64)
+        {
+            // chroma: the deviation of each channel from the texel's own mean, before and after
+            double m0 = (rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3.0, m1 = (back.Rgba[o] + back.Rgba[o + 1] + back.Rgba[o + 2]) / 3.0;
+            double ce = 0;
+            for (int c = 0; c < 3; c++) ce = Math.Max(ce, Math.Abs((back.Rgba[o + c] - m1) - (rgba[o + c] - m0)));
+            chromaDark += ce; nDark++; if (ce >= 4) tinted++;
+        }
+    }
+    errs.Sort();
+    Console.WriteLine($"{Path.GetFileName(args[1])} {w}x{h}: error mean {errs.Average():0.00}, 99% {errs[(int)(errs.Count * 0.99)]}, worst {errs[^1]} (of 255); dark texels {nDark}: colour shift mean {chromaDark / Math.Max(nDark, 1):0.00}, {tinted * 100.0 / Math.Max(nDark, 1):0.0}% visibly tinted (4+)");
+    if (args.Length > 2) SavePng(args[2], back.Rgba, w, h);
+    return;
+}
+
+if (cmd == "groundbase")
+{
+    // groundbase <level.rfa> <outDir> [size] : the level's ground as it is, and with the editor's merge records (sun
+    // shadow, light pools) taken back out - the ground as painted - each as a DDS at the atlas size and a small PNG.
+    var arc = new RefractorFlatArchive(args[1]);
+    Directory.CreateDirectory(args[2]);
+    var tiles = arc.Entries.Where(e => { var n = Fwd(e.Name); return n.Contains("/Textures/tx", StringComparison.OrdinalIgnoreCase) && n.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) && n.Split('/').Length == 5; })
+                           .Select(e => (e.Name, arc.Read(e))).ToList();
+    var terrain = Encoding.Latin1.GetString(arc.Read(arc.Entries.First(e => Fwd(e.Name).EndsWith("/Init/Terrain.con", StringComparison.OrdinalIgnoreCase))));
+    var cfg = RefractorForge.Formats.Terrain.TerrainConfig.Parse(terrain.Replace("\r\n", "\n").Split('\n'));
+    var tt = TerrainTexture.FromTileBytes(tiles, cfg.WorldSize)!;
+    int size = args.Length > 3 ? int.Parse(args[3]) : 4096;
+    var atlas = tt.BakeAtlas(size);
+    Texture2D? Rec(string leaf) { var e = arc.Entries.FirstOrDefault(x => Fwd(x.Name).EndsWith("/Textures/" + leaf, StringComparison.OrdinalIgnoreCase)); return e is null ? null : TgaTexture.Decode(arc.Read(e)); }
+    var shadow = Rec("RF_GroundShadowMerge.tga"); var pool = Rec("RF_GroundLightMerge.tga");
+    if (LightBake.IsNeutralFactor(shadow)) shadow = null;
+    if (LightBake.IsNeutralFactor(pool)) pool = null;
+    var painted = GroundLightBake.Unbaked(atlas, shadow, pool);
+    double M(Texture2D t) { double sum = 0; long n = 0; for (long i = 0; i < (long)t.Width * t.Height; i += 61) { long o = i * 4; sum += 0.2126 * t.Rgba[o] + 0.7152 * t.Rgba[o + 1] + 0.0722 * t.Rgba[o + 2]; n++; } return sum / n; }
+    Console.WriteLine($"ground {atlas.Width}x{atlas.Height}, mean {M(atlas):0.0}; shadow record {(shadow is null ? "none" : $"{shadow.Width}x{shadow.Height}")}, pool record {(pool is null ? "none" : $"{pool.Width}x{pool.Height}")}; with them taken out, mean {M(painted):0.0}");
+    DdsTexture.Save(atlas, Path.Combine(args[2], "ground_as_is.dds"));
+    DdsTexture.Save(painted, Path.Combine(args[2], "ground_painted.dds"));
+    var small = GroundLightBake.ScaledTo(atlas, 1024, 1024); SavePng(Path.Combine(args[2], "ground_as_is.png"), small.Rgba, 1024, 1024);
+    var smallP = GroundLightBake.ScaledTo(painted, 1024, 1024); SavePng(Path.Combine(args[2], "ground_painted.png"), smallP.Rgba, 1024, 1024);
+    return;
+}
+
+if (cmd == "groundcmp")
+{
+    // groundcmp <original.dds> <level.rfa> [<level.rfa> ...] : each archive's ground against the copy kept before the
+    // first bake, at the copy's size. A bake that starts from the copy leaves the same ratio every time; one that
+    // starts from an already-baked ground multiplies its shadow in again, so the shade gets darker save after save.
+    var orig = DdsTexture.Load(args[1]) ?? throw new InvalidDataException("original not decodable");
+    int size = orig.Width;
+    Console.WriteLine($"original {orig.Width}x{orig.Height}");
+    for (int a = 2; a < args.Length; a++)
+    {
+        var arc = new RefractorFlatArchive(args[a]);
+        var tiles = arc.Entries.Where(e => { var n = Fwd(e.Name); return n.Contains("/Textures/tx", StringComparison.OrdinalIgnoreCase) && n.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) && n.Split('/').Length == 5; })
+                               .Select(e => (e.Name, arc.Read(e))).ToList();
+        var terrain = Encoding.Latin1.GetString(arc.Read(arc.Entries.First(e => Fwd(e.Name).EndsWith("/Init/Terrain.con", StringComparison.OrdinalIgnoreCase))));
+        var cfg = RefractorForge.Formats.Terrain.TerrainConfig.Parse(terrain.Replace("\r\n", "\n").Split('\n'));
+        var tt = TerrainTexture.FromTileBytes(tiles, cfg.WorldSize)!;
+        var at = tt.BakeAtlas(size);
+        int n = size * size; var ratios = new List<float>(n);
+        double sumO = 0, sumC = 0;
+        for (int i = 0; i < n; i++)
+        {
+            float lo = 0.2126f * orig.Rgba[i * 4] + 0.7152f * orig.Rgba[i * 4 + 1] + 0.0722f * orig.Rgba[i * 4 + 2];
+            float lc = 0.2126f * at.Rgba[i * 4] + 0.7152f * at.Rgba[i * 4 + 1] + 0.0722f * at.Rgba[i * 4 + 2];
+            sumO += lo; sumC += lc;
+            if (lo > 20f) ratios.Add(lc / lo);
+        }
+        ratios.Sort();
+        float Q(double q) => ratios[(int)Math.Clamp(q * (ratios.Count - 1), 0, ratios.Count - 1)];
+        int sizeTile = tiles.Count > 0 ? (DdsTexture.Decode(tiles[0].Item2)?.Width ?? 0) : 0;
+        Console.WriteLine($"{Path.GetFileName(args[a])}: {tiles.Count} tiles of {sizeTile}px; mean brightness {sumC / n:0.0} vs original {sumO / n:0.0}; "
+                          + $"ratio to original: 5% {Q(0.05):0.00}, 25% {Q(0.25):0.00}, median {Q(0.5):0.00}, 75% {Q(0.75):0.00}, 95% {Q(0.95):0.00}");
+    }
+    return;
+}
+
 if (cmd == "ground")
 {
     // ground <level.rfa> x z [x z ...] : the terrain tiles' colour under each point, over growing windows.
@@ -908,6 +1061,461 @@ if (cmd == "variant")
     return;
 }
 
+if (cmd == "meshnear")
+{
+    // meshnear <archive.rfa> <mesh leaf> <objX objY objZ yawDeg> <worldX worldY worldZ> <radius m> : the pieces of a
+    // placed mesh within a radius of a WORLD point (e.g. the editor camera), split into connected pieces by vertex
+    // POSITION, each with its triangle count, size, centre (mesh-local and world) and texture rectangle.
+    var ic = System.Globalization.CultureInfo.InvariantCulture;
+    float F(int i) => float.Parse(args[i], ic);
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    var opos = new Vector3(F(3), F(4), F(5)); float yaw = F(6) * MathF.PI / 180f;
+    var world = Matrix4x4.CreateFromYawPitchRoll(yaw, 0, 0) * Matrix4x4.CreateTranslation(opos);
+    Matrix4x4.Invert(world, out var inv);
+    var wp = new Vector3(F(7), F(8), F(9)); float rad = F(10);
+    var lp = Vector3.Transform(wp, inv);
+    Console.WriteLine($"world ({wp.X:0.0}, {wp.Y:0.0}, {wp.Z:0.0}) is mesh-local ({lp.X:0.00}, {lp.Y:0.00}, {lp.Z:0.00})");
+    foreach (var mat in sm.Lods[0])
+    {
+        var v = mat.Vertices; var f = mat.Faces;
+        var near = new List<(int A, int B, int C)>();
+        foreach (var t in f)
+        {
+            if (t.A >= v.Length || t.B >= v.Length || t.C >= v.Length) continue;
+            var c = (V3(v[t.A]) + V3(v[t.B]) + V3(v[t.C])) / 3f;
+            if ((c - lp).Length() <= rad) near.Add(t);
+        }
+        if (near.Count == 0) continue;
+        var parent = new Dictionary<(int, int, int), (int, int, int)>();
+        (int, int, int) K(int i) => ((int)MathF.Round(v[i].X * 1000), (int)MathF.Round(v[i].Y * 1000), (int)MathF.Round(v[i].Z * 1000));
+        (int, int, int) Find((int, int, int) x) { while (parent.TryGetValue(x, out var p2) && p2 != x) x = p2; return x; }
+        void Union((int, int, int) a, (int, int, int) b) { a = Find(a); b = Find(b); if (a != b) parent[a] = b; }
+        foreach (var (a, b, c) in near) { foreach (var k in new[] { K(a), K(b), K(c) }) parent.TryAdd(k, k); Union(K(a), K(b)); Union(K(b), K(c)); }
+        var pieces = near.GroupBy(t => Find(K(t.A))).Select(g =>
+        {
+            var lo = new Vector3(float.MaxValue); var hi = new Vector3(float.MinValue);
+            float u0 = 9, v0 = 9, u1 = -9, v1 = -9;
+            foreach (var (a, b, c) in g) foreach (int i in new[] { a, b, c })
+            {
+                lo = Vector3.Min(lo, V3(v[i])); hi = Vector3.Max(hi, V3(v[i]));
+                if (i < mat.Uvs.Length) { u0 = MathF.Min(u0, mat.Uvs[i].U); v0 = MathF.Min(v0, mat.Uvs[i].V); u1 = MathF.Max(u1, mat.Uvs[i].U); v1 = MathF.Max(v1, mat.Uvs[i].V); }
+            }
+            return (Tris: g.Count(), Lo: lo, Hi: hi, U0: u0, V0: v0, U1: u1, V1: v1);
+        }).OrderBy(x => ((x.Lo + x.Hi) / 2 - lp).Length()).ToList();
+        Console.WriteLine($"{mat.Name}: {near.Count} triangles in {pieces.Count} piece(s)");
+        foreach (var x in pieces.Take(14))
+        {
+            var c = (x.Lo + x.Hi) / 2; var d = x.Hi - x.Lo; var w = Vector3.Transform(c, world);
+            Console.WriteLine($"   {x.Tris,4} tris {d.X:0.00}x{d.Y:0.00}x{d.Z:0.00} m at local ({c.X:0.00}, {c.Y:0.00}, {c.Z:0.00}) world ({w.X:0.0}, {w.Y:0.0}, {w.Z:0.0}), {(c - lp).Length():0.0} m away, uv ({x.U0:0.000},{x.V0:0.000})-({x.U1:0.000},{x.V1:0.000})");
+        }
+    }
+    return;
+}
+static Vector3 V3(RefractorForge.Formats.Geometry.Vec3 a) => new(a.X, a.Y, a.Z);
+
+if (cmd == "fitglow")
+{
+    // fitglow <level.rfa> <lamp template> <lamp mesh leaf> <lamp texture.png> <r> <g> <b> <outDir> [level] [baseSub]
+    // [staticObjects.con objects.con init.con] : FittingGlow for one lamp type - the glow object's files plus
+    // StaticObjects.con / Objects/Objects.con / Init.con with it placed on every lamp, all under outDir at their paths
+    // inside the level folder. Pass the three .con files to chain a second lamp type on top of the first one's output.
+    var ic = System.Globalization.CultureInfo.InvariantCulture;
+    var arc = new RefractorFlatArchive(args[1]);
+    string lampTpl = args[2], lampMesh = args[3], outDir = args[8];
+    string level = args.Length > 9 ? args[9] : "al_vietnas", baseSub = args.Length > 10 ? args[10] : "BfVietnam";
+    var colour = new Vector3(float.Parse(args[5], ic), float.Parse(args[6], ic), float.Parse(args[7], ic));
+    var smE = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + lampMesh + ".sm", StringComparison.OrdinalIgnoreCase));
+    var rsE = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + lampMesh + ".rs", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(smE));
+    var shaders = RsShaderSet.Parse(Encoding.Latin1.GetString(arc.Read(rsE)));
+    var (tex, tw, th) = LoadImage(args[4]);
+    var glass = new List<RefractorForge.Formats.Con.FittingGlow.GlassTri>();
+    foreach (var m in sm.Lods[0])
+    {
+        string? texName = shaders.Materials.TryGetValue(m.Name, out var sh) ? sh.Texture : null;
+        bool cand = RefractorForge.Formats.Con.FittingGlow.IsGlassTexture(texName);
+        var sel = cand ? RefractorForge.Formats.Con.FittingGlow.SelectGlass(m, tex, tw, th) : new();
+        Console.WriteLine($"  {m.Name}: texture {texName ?? "?"} -> {(cand ? $"{sel.Count} of {m.Faces.Length} faces are glass" : "not glass")}");
+        glass.AddRange(sel);
+    }
+    if (glass.Count == 0) { Console.WriteLine("no glass found"); return; }
+    var fits = RefractorForge.Formats.Con.FittingGlow.Fittings(glass);
+    var glowPx = RefractorForge.Formats.Con.FittingGlow.Texture(tex, tw, th, colour);
+    var dds = DdsTexture.EncodeUncompressedMipped(new Texture2D(256, 256, glowPx));
+    var built = RefractorForge.Formats.Con.FittingGlow.Build(level, baseSub, lampMesh, glass, dds);
+    Directory.CreateDirectory(outDir);
+    SavePng(Path.Combine(outDir, built.Template + "_preview.png"), glowPx, 256, 256);
+    string Lvl(string rel) => Path.Combine(outDir, rel.Replace('/', Path.DirectorySeparatorChar));
+    foreach (var (rel, bytes) in built.Files) { Directory.CreateDirectory(Path.GetDirectoryName(Lvl(rel))!); File.WriteAllBytes(Lvl(rel), bytes); }
+    string ReadCon(int argIdx, string suffix) => args.Length > argIdx
+        ? File.ReadAllText(args[argIdx], Encoding.Latin1)
+        : Encoding.Latin1.GetString(arc.Read(arc.Entries.First(x => Fwd(x.Name).EndsWith($"levels/{level}/{suffix}", StringComparison.OrdinalIgnoreCase))));
+    var so = RefractorForge.Formats.Con.FittingGlow.PlaceOnLamps(ReadCon(11, "StaticObjects.con"), lampTpl, built.Template, out int placed);
+    var oc = RefractorForge.Formats.Con.DecalObject.PatchObjectsCon(ReadCon(12, "Objects/Objects.con"), built.RunLine);
+    var init = RefractorForge.Formats.Con.DecalObject.PatchInitCon(ReadCon(13, "Init.con"), level, baseSub);
+    File.WriteAllText(Lvl("StaticObjects.con"), so, Encoding.Latin1);
+    Directory.CreateDirectory(Lvl("Objects"));
+    File.WriteAllText(Lvl("Objects/Objects.con"), oc, Encoding.Latin1);
+    File.WriteAllText(Lvl("Init.con"), init, Encoding.Latin1);
+    var shellTris = built.Mesh.SubMeshes.Sum(s => s.Faces.Count);
+    Console.WriteLine($"{built.Template}: {glass.Count} glass faces in {fits.Count} fitting(s) -> {shellTris} triangles (inner + outer shell), placed on {placed} {lampTpl}; files in {outDir}");
+    return;
+}
+
+if (cmd == "uvclass")
+{
+    // uvclass <archive.rfa> <mesh leaf> <texture.png> : for the first fitting-sized piece, every face with its UV
+    // centroid (as stored, and wrapped) and the texture colour there - to tell glass from metal.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    var (rgba, w, h) = LoadImage(args[3]);
+    var m = sm.Lods[0][0];
+    float uLo = 9, uHi = -9, vLo = 9, vHi = -9;
+    foreach (var uv in m.Uvs) { uLo = MathF.Min(uLo, uv.U); uHi = MathF.Max(uHi, uv.U); vLo = MathF.Min(vLo, uv.V); vHi = MathF.Max(vHi, uv.V); }
+    Console.WriteLine($"uv range U {uLo:0.000}..{uHi:0.000}  V {vLo:0.000}..{vHi:0.000}");
+    // faces of the piece nearest the first vertex
+    var c0 = V3(m.Vertices[m.Faces[0].A]);
+    foreach (var (a, b, c) in m.Faces.Where(f => (V3(m.Vertices[f.A]) - c0).Length() < 0.6f))
+    {
+        float u = (m.Uvs[a].U + m.Uvs[b].U + m.Uvs[c].U) / 3, v = (m.Uvs[a].V + m.Uvs[b].V + m.Uvs[c].V) / 3;
+        float uw = u - MathF.Floor(u), vw = v - MathF.Floor(v);
+        int px = Math.Clamp((int)(uw * w), 0, w - 1), py = Math.Clamp((int)(vw * h), 0, h - 1);
+        int o = (py * w + px) * 4;
+        var n = Vector3.Normalize(V3(m.Normals[a]) + V3(m.Normals[b]) + V3(m.Normals[c]));
+        var cen = (V3(m.Vertices[a]) + V3(m.Vertices[b]) + V3(m.Vertices[c])) / 3 - c0;
+        Console.WriteLine($"uv ({u:0.000},{v:0.000}) tex ({rgba[o]},{rgba[o + 1]},{rgba[o + 2]},{rgba[o + 3]})  n ({n.X:0.0},{n.Y:0.0},{n.Z:0.0})  at ({cen.X:0.00},{cen.Y:0.00},{cen.Z:0.00})");
+    }
+    return;
+}
+
+if (cmd == "lampblock")
+{
+    // lampblock <archive.rfa> <mesh leaf> <x y z yawDeg> <lights.json> : how enclosed each placed lamp is by one placed
+    // mesh (a lamp fitting) - the share of 512 directions from the lamp that hit the mesh within 1 m.
+    var ic = System.Globalization.CultureInfo.InvariantCulture;
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    var world = Matrix4x4.CreateFromYawPitchRoll(float.Parse(args[6], ic) * MathF.PI / 180f, 0, 0)
+              * Matrix4x4.CreateTranslation(float.Parse(args[3], ic), float.Parse(args[4], ic), float.Parse(args[5], ic));
+    var tris = new List<(Vector3, Vector3, Vector3)>();
+    foreach (var m in sm.Lods[0]) foreach (var (a, b, c) in m.Faces)
+        tris.Add((Vector3.Transform(V3(m.Vertices[a]), world), Vector3.Transform(V3(m.Vertices[b]), world), Vector3.Transform(V3(m.Vertices[c]), world)));
+    var scene = RayScene.Build(tris)!;
+    using var doc = JsonDocument.Parse(File.ReadAllText(args[7]));
+    int n = 512, idx = 0; var hist = new int[11];
+    foreach (var l in doc.RootElement.GetProperty("Lights").EnumerateArray())
+    {
+        var p = l.GetProperty("Position");
+        var lp = new Vector3(p.GetProperty("X").GetSingle(), p.GetProperty("Y").GetSingle(), p.GetProperty("Z").GetSingle());
+        int hit = 0; float nearest = 99;
+        for (int k = 0; k < n; k++)
+        {
+            // even directions over the sphere (golden spiral)
+            float y = 1 - 2 * (k + 0.5f) / n, r = MathF.Sqrt(1 - y * y), ph = k * 2.399963f;
+            var d = new Vector3(MathF.Cos(ph) * r, y, MathF.Sin(ph) * r);
+            if (scene.Trace(lp, d, out var h, 1f, args.Length > 8 ? float.Parse(args[8], ic) : 0f)) { hit++; nearest = MathF.Min(nearest, h.Distance); }
+        }
+        float share = hit / (float)n; hist[(int)(share * 10)]++;
+        if (share > 0.05f) Console.WriteLine($"lamp {idx,2} {l.GetProperty("Name").GetString(),-14} ({lp.X:0.0},{lp.Y:0.0},{lp.Z:0.0}): {share * 100,5:0.0}% of directions blocked within 1 m, nearest {nearest:0.00} m");
+        idx++;
+    }
+    Console.WriteLine($"{idx} lamps; blocked-share histogram by 10%: {string.Join(" ", hist)}");
+    return;
+}
+
+if (cmd == "applysplit")
+{
+    // applysplit <objects.con> <geometries.con> <geometry> <pieces> <level> <baseSub> <outDir> : record a split in the
+    // lightmap-ready copies' scripts (LightmapReady.ApplySplit) - the same text every later lightmap-ready run writes.
+    var (o, g) = RefractorForge.Formats.Con.LightmapReady.ApplySplit(File.ReadAllText(args[1], Encoding.Latin1), File.ReadAllText(args[2], Encoding.Latin1),
+                                                                    args[3], int.Parse(args[4]), args[5], args[6], out int owners);
+    Directory.CreateDirectory(args[7]);
+    File.WriteAllBytes(Path.Combine(args[7], "Objects.con"), Encoding.Latin1.GetBytes(o));
+    File.WriteAllBytes(Path.Combine(args[7], "Geometries.con"), Encoding.Latin1.GetBytes(g));
+    Console.WriteLine($"{owners} template(s) now draw {args[3]} as {args[4]} pieces");
+    return;
+}
+
+if (cmd == "lightonly")
+{
+    // lightonly <archive.rfa> <entry .rs path suffix> <out.rs> : the shader with LightmapReady's selfillum recipe
+    // applied (materialDiffuse 1, selfillum 1 1 1, specular and normal map off) - the game then draws the lightmap itself.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith(args[2], StringComparison.OrdinalIgnoreCase));
+    var rs = Encoding.Latin1.GetString(arc.Read(e));
+    var outRs = RefractorForge.Formats.Con.LightmapReady.LightOnlyShader(rs, new RefractorForge.Formats.Con.LightmapReady.LightOnly(false, true));
+    File.WriteAllBytes(args[3], Encoding.Latin1.GetBytes(outRs));
+    Console.WriteLine(outRs);
+    return;
+}
+
+if (cmd == "stairs")
+{
+    // stairs <archive.rfa> <mesh leaf> <lightmap.tga> : find flights of stairs in a mesh (runs of narrow flat treads
+    // stepping up) and print each tread's lightmap rectangle in texels and what the map holds there.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    var t = TgaTexture.Decode(File.ReadAllBytes(args[3]))!;
+    var treads = new List<(string Mat, Vector3 Lo, Vector3 Hi, float U0, float V0, float U1, float V1, int Tris, List<(Vector2, Vector2, Vector2)> UvTris)>();
+    foreach (var mat in sm.Lods[0])
+    {
+        if (mat.LightmapUvs.Length == 0) continue;
+        var v = mat.Vertices;
+        var up = mat.Faces.Where(f =>
+        {
+            var n = Vector3.Cross(V3(v[f.B]) - V3(v[f.A]), V3(v[f.C]) - V3(v[f.A]));
+            return n.Length() > 1e-6f && MathF.Abs(Vector3.Normalize(n).Y) > 0.95f;
+        }).ToList();
+        var parent = new Dictionary<(int, int, int), (int, int, int)>();
+        (int, int, int) K(int i) => ((int)MathF.Round(v[i].X * 100), (int)MathF.Round(v[i].Y * 100), (int)MathF.Round(v[i].Z * 100));
+        (int, int, int) Find((int, int, int) x) { while (parent.TryGetValue(x, out var p2) && p2 != x) x = p2; return x; }
+        foreach (var f in up) { foreach (var k in new[] { K(f.A), K(f.B), K(f.C) }) parent.TryAdd(k, k); var a = Find(K(f.A)); var b = Find(K(f.B)); if (a != b) parent[a] = b; a = Find(K(f.B)); b = Find(K(f.C)); if (a != b) parent[a] = b; }
+        foreach (var g in up.GroupBy(f => Find(K(f.A))))
+        {
+            var lo = new Vector3(float.MaxValue); var hi = new Vector3(float.MinValue);
+            float u0 = 9, v0 = 9, u1 = -9, v1 = -9; var uvt = new List<(Vector2, Vector2, Vector2)>();
+            foreach (var f in g)
+            {
+                foreach (int i in new[] { f.A, f.B, f.C })
+                {
+                    lo = Vector3.Min(lo, V3(v[i])); hi = Vector3.Max(hi, V3(v[i]));
+                    var (lu, lv) = mat.LightmapUvs[i]; u0 = MathF.Min(u0, lu); v0 = MathF.Min(v0, lv); u1 = MathF.Max(u1, lu); v1 = MathF.Max(v1, lv);
+                }
+                Vector2 L(int i) => new(mat.LightmapUvs[i].U, mat.LightmapUvs[i].V);
+                uvt.Add((L(f.A), L(f.B), L(f.C)));
+            }
+            var d = hi - lo; float narrow = MathF.Min(d.X, d.Z), wide = MathF.Max(d.X, d.Z);
+            if (d.Y < 0.03f && narrow is > 0.12f and < 0.5f && wide > 0.5f && wide < 6f) treads.Add((mat.Name, lo, hi, u0, v0, u1, v1, g.Count(), uvt));
+        }
+    }
+    // Flights: treads whose centres line up within a couple of metres and step up by a riser's height.
+    var used = new bool[treads.Count]; int flight = 0;
+    var order = Enumerable.Range(0, treads.Count).OrderBy(i => treads[i].Lo.Y).ToList();
+    foreach (int s in order)
+    {
+        if (used[s]) continue;
+        var run = new List<int> { s }; used[s] = true;
+        while (true)
+        {
+            var last = treads[run[^1]]; var lc = (last.Lo + last.Hi) / 2;
+            int next = order.FirstOrDefault(j => !used[j] && treads[j].Lo.Y - last.Lo.Y is > 0.08f and < 0.35f
+                && new Vector2(((treads[j].Lo + treads[j].Hi) / 2).X - lc.X, ((treads[j].Lo + treads[j].Hi) / 2).Z - lc.Z).Length() < 0.6f, -1);
+            if (next < 0) break;
+            run.Add(next); used[next] = true;
+        }
+        if (run.Count < 5) continue;
+        flight++;
+        var c0 = (treads[run[0]].Lo + treads[run[0]].Hi) / 2;
+        Console.WriteLine($"flight {flight}: {run.Count} treads from local ({c0.X:0.0}, {c0.Y:0.0}, {c0.Z:0.0})");
+        foreach (int i in run)
+        {
+            var tr = treads[i];
+            // mean / min / max of the texels whose centre lies inside the tread's UV triangles
+            int x0 = (int)(tr.U0 * t.Width), x1 = (int)MathF.Ceiling(tr.U1 * t.Width), y0 = (int)(tr.V0 * t.Height), y1 = (int)MathF.Ceiling(tr.V1 * t.Height);
+            int n = 0; Vector3 sum = Vector3.Zero, mn = new(999), mx = Vector3.Zero;
+            for (int y = Math.Max(y0, 0); y < Math.Min(y1, t.Height); y++)
+                for (int x = Math.Max(x0, 0); x < Math.Min(x1, t.Width); x++)
+                {
+                    var p = new Vector2((x + 0.5f) / t.Width, (y + 0.5f) / t.Height);
+                    if (!tr.UvTris.Any(q => InTri(p, q.Item1, q.Item2, q.Item3))) continue;
+                    int o = (y * t.Width + x) * 4; var col = new Vector3(t.Rgba[o], t.Rgba[o + 1], t.Rgba[o + 2]);
+                    sum += col; mn = Vector3.Min(mn, col); mx = Vector3.Max(mx, col); n++;
+                }
+            var m = n > 0 ? sum / n : Vector3.Zero;
+            Console.WriteLine($"   y {tr.Lo.Y,6:0.00} {tr.Hi.X - tr.Lo.X:0.00}x{tr.Hi.Z - tr.Lo.Z:0.00} m {tr.Mat[^9..]} uv {(tr.U1 - tr.U0) * t.Width,5:0.0}x{(tr.V1 - tr.V0) * t.Height,5:0.0} px at ({tr.U0 * t.Width:0},{tr.V0 * t.Height:0}), {n,4} texels inside, mean ({m.X:0},{m.Y:0},{m.Z:0}) min ({(n > 0 ? mn.X : 0):0},{(n > 0 ? mn.Y : 0):0}) max ({mx.X:0},{mx.Y:0})");
+        }
+    }
+    Console.WriteLine($"{treads.Count} tread-like pieces, {flight} flight(s)");
+    return;
+}
+static bool InTri(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+{
+    float d1 = (p.X - b.X) * (a.Y - b.Y) - (a.X - b.X) * (p.Y - b.Y);
+    float d2 = (p.X - c.X) * (b.Y - c.Y) - (b.X - c.X) * (p.Y - c.Y);
+    float d3 = (p.X - a.X) * (c.Y - a.Y) - (c.X - a.X) * (p.Y - a.Y);
+    bool neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(neg && pos);
+}
+
+if (cmd == "unwrapcheck")
+{
+    // unwrapcheck <archive.rfa> <mesh leaf> [texels/m] : what the editor's own unwrapper would make of a mesh - charts,
+    // gutters, and the texel density it reaches at the 1024 ceiling - next to the density of the unwrap it has now.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    double area = 0, uvArea = 0;
+    foreach (var mat in sm.Lods[0])
+        foreach (var f in mat.Faces)
+        {
+            var a = V3(mat.Vertices[f.A]); var b = V3(mat.Vertices[f.B]); var c = V3(mat.Vertices[f.C]);
+            area += Vector3.Cross(b - a, c - a).Length() / 2;
+            if (mat.LightmapUvs.Length > 0)
+            {
+                var (ua, va) = mat.LightmapUvs[f.A]; var (ub, vb) = mat.LightmapUvs[f.B]; var (uc, vc) = mat.LightmapUvs[f.C];
+                uvArea += Math.Abs((ub - ua) * (vc - va) - (uc - ua) * (vb - va)) / 2;
+            }
+        }
+    Console.WriteLine($"surface {area:0} m2; current unwrap covers {uvArea * 100:0.0}% of the map -> {Math.Sqrt(uvArea * 1024 * 1024 / area):0.00} texels/m mean at 1024");
+    var opt = new RefractorForge.Formats.Mesh.LightmapUnwrapper.UnwrapOptions { DesiredTexelsPerMetre = args.Length > 3 ? float.Parse(args[3]) : 16f, PreferredMaxBakeSize = 1024, MinTexelsPerMetre = 0.5f };
+    var r = RefractorForge.Formats.Mesh.LightmapUnwrapper.Unwrap(sm, opt);
+    var d = r.Diagnostics;
+    Console.WriteLine($"editor unwrap: {r.Status} ({d.Reason}); {d.Charts} charts ({d.ChartsMerged} merged), vertices {d.VerticesIn} -> {d.VerticesOut}, bake size {d.MinBakeSize}, " +
+                      $"{d.MeanTexelsPerMetreAt(1024):0.00} texels/m at 1024, coverage {d.AtlasCoverage * 100:0.0}%");
+    return;
+}
+
+if (cmd == "split")
+{
+    // split <archive.rfa> <mesh leaf> <pieces> <outDir> : cut a mesh into pieces with their own unwraps
+    // (MeshSplitter), write <leaf without _M1>_pNN_M1.sm/.rs to outDir, and prove the pieces together hold every
+    // triangle of the original with the same positions, normals and texture uvs.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var rsE = arc.Entries.FirstOrDefault(x => Fwd(x.Name).EndsWith("/" + args[2] + ".rs", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    int n = int.Parse(args[3]); string outDir = args[4]; Directory.CreateDirectory(outDir);
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var res = RefractorForge.Formats.Mesh.MeshSplitter.Split(sm, n);
+    if (!res.Ok) { Console.WriteLine("FAILED: " + res.Error); return; }
+    string stem = System.Text.RegularExpressions.Regex.Replace(args[2], "_[mM]1$", "");
+    string Key(RefractorForge.Formats.Rfa.SmMaterial m, int a, int b, int c)
+    {
+        string K(int i) => $"{m.Vertices[i].X:R},{m.Vertices[i].Y:R},{m.Vertices[i].Z:R}/{m.Normals[i].X:R},{m.Normals[i].Y:R},{m.Normals[i].Z:R}/{m.Uvs[i].U:R},{m.Uvs[i].V:R}";
+        var ks = new[] { K(a), K(b), K(c) };
+        // a triangle is the same triangle from any of its three corners, in the same winding
+        int s0 = Array.IndexOf(ks, ks.Min()); return m.Name + "|" + ks[s0] + "|" + ks[(s0 + 1) % 3] + "|" + ks[(s0 + 2) % 3];
+    }
+    var want = new Dictionary<string, int>();
+    foreach (var m in sm.Lods[0]) foreach (var (a, b, c) in m.Faces) { var k = Key(m, a, b, c); want[k] = want.GetValueOrDefault(k) + 1; }
+    int colPieces = 0;
+    foreach (var p in res.Pieces)
+    {
+        string name = $"{stem}_p{p.Index:00}_M1";
+        File.WriteAllBytes(Path.Combine(outDir, name + ".sm"), p.Sm);
+        if (rsE is not null) File.WriteAllBytes(Path.Combine(outDir, name + ".rs"), arc.Read(rsE));
+        var back = StandardMesh.Parse(p.Sm);
+        if (back.CollisionSections.Count > 0) colPieces++;
+        foreach (var m in back.Lods[0]) foreach (var (a, b, c) in m.Faces) { var k = Key(m, a, b, c); want[k] = want.GetValueOrDefault(k) - 1; }
+        var d = p.Unwrap;
+        Console.WriteLine($"{name}: {p.Triangles,6} tris {p.AreaSqM,7:0} m2, box ({p.Min.X:0},{p.Min.Y:0},{p.Min.Z:0})-({p.Max.X:0},{p.Max.Y:0},{p.Max.Z:0}), " +
+                          $"{d.Charts} charts, {d.MeanTexelsPerMetreAt(1024):0.0} texels/m at 1024, {p.Sm.Length / 1024} KB{(back.CollisionSections.Count > 0 ? ", COLLISION" : "")}");
+    }
+    int missing = want.Values.Where(v => v > 0).Sum(), extra = -want.Values.Where(v => v < 0).Sum();
+    Console.WriteLine($"{res.Pieces.Count} pieces in {sw.Elapsed.TotalSeconds:0.0} s; triangles missing {missing}, extra {extra}; collision on {colPieces} piece(s) " +
+                      (missing == 0 && extra == 0 && colPieces == (sm.CollisionSections.Count > 0 ? 1 : 0) && res.Pieces[0].Sm is { } p0 && StandardMesh.Parse(p0).CollisionSections.Count == sm.CollisionSections.Count ? "- SPLIT CHECK PASSED" : "- SPLIT CHECK FAILED"));
+    return;
+}
+
+if (cmd == "lmfaces")
+{
+    // lmfaces <archive.rfa> <mesh leaf> <lightmap.tga> : what a lightmap holds on the mesh's ceilings, floors and walls
+    // (by face normal), per material - mean colour and the share of faces that got (nearly) nothing.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    var t = TgaTexture.Decode(File.ReadAllBytes(args[3]))!;
+    Vector3 At(float u, float v)
+    {
+        int x = Math.Clamp((int)(u * t.Width), 0, t.Width - 1), y = Math.Clamp((int)(v * t.Height), 0, t.Height - 1);
+        int o = (y * t.Width + x) * 4; return new Vector3(t.Rgba[o], t.Rgba[o + 1], t.Rgba[o + 2]);
+    }
+    foreach (var mat in sm.Lods[0])
+    {
+        if (mat.LightmapUvs.Length == 0) continue;
+        var groups = new Dictionary<string, (int N, int Dark, Vector3 Sum, float Area)>();
+        foreach (var f in mat.Faces)
+        {
+            var a = V3(mat.Vertices[f.A]); var b = V3(mat.Vertices[f.B]); var c = V3(mat.Vertices[f.C]);
+            var cr = Vector3.Cross(b - a, c - a); float area = cr.Length() / 2; if (area < 1e-6f) continue;
+            var n = V3(mat.Normals[f.A]) + V3(mat.Normals[f.B]) + V3(mat.Normals[f.C]); n = Vector3.Normalize(n);
+            string k = n.Y < -0.7f ? "ceiling" : n.Y > 0.7f ? "floor" : "wall";
+            var (ua, va) = mat.LightmapUvs[f.A]; var (ub, vb) = mat.LightmapUvs[f.B]; var (uc, vc) = mat.LightmapUvs[f.C];
+            var col = At((ua + ub + uc) / 3, (va + vb + vc) / 3);
+            var g = groups.GetValueOrDefault(k);
+            groups[k] = (g.N + 1, g.Dark + (col.X + col.Y + col.Z < 9 ? 1 : 0), g.Sum + col * area, g.Area + area);
+        }
+        foreach (var (k, g) in groups.OrderBy(x => x.Key))
+        {
+            var m = g.Sum / g.Area;
+            Console.WriteLine($"{mat.Name,-36} {k,-8} {g.N,6} faces {g.Area,8:0} m2  mean ({m.X:0},{m.Y:0},{m.Z:0})  black {g.Dark * 100.0 / g.N:0}%");
+        }
+    }
+    return;
+}
+
+if (cmd == "meshclusters")
+{
+    // meshclusters <archive.rfa> <mesh leaf> [maxSize m] : split each material of a mesh's first LOD into connected
+    // pieces (triangles sharing a vertex POSITION), keep the small ones, and group the alike (same triangle count and
+    // size to 2 cm). A fitting repeated many times - a bulb, a bracket - shows up as one group with many copies.
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith("/" + args[2] + ".sm", StringComparison.OrdinalIgnoreCase));
+    var sm = StandardMesh.Parse(arc.Read(e));
+    float maxSize = args.Length > 3 ? float.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture) : 1.5f;
+    foreach (var mat in sm.Lods[0])
+    {
+        var v = mat.Vertices; var f = mat.Faces;
+        // Union vertices that sit at the same position (a mesh splits them along UV seams).
+        var parent = new int[v.Length];
+        for (int i = 0; i < v.Length; i++) parent[i] = i;
+        int Find(int x) { while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
+        void Union(int a, int b) { a = Find(a); b = Find(b); if (a != b) parent[a] = b; }
+        var byPos = new Dictionary<(int, int, int), int>();
+        for (int i = 0; i < v.Length; i++)
+        {
+            var k = ((int)MathF.Round(v[i].X * 1000), (int)MathF.Round(v[i].Y * 1000), (int)MathF.Round(v[i].Z * 1000));
+            if (byPos.TryGetValue(k, out int j)) { if (!args.Contains("--by-index")) Union(i, j); } else byPos[k] = i;
+        }
+        foreach (var (a, b, c) in f) { if (a < v.Length && b < v.Length && c < v.Length) { Union(a, b); Union(b, c); } }
+        var comps = new Dictionary<int, (Vector3 Lo, Vector3 Hi, int Tris, float U0, float V0, float U1, float V1)>();
+        foreach (var (a, b, c) in f)
+        {
+            if (a >= v.Length || b >= v.Length || c >= v.Length) continue;
+            int r = Find(a);
+            (Vector3 Lo, Vector3 Hi, int Tris, float U0, float V0, float U1, float V1) cur = comps.TryGetValue(r, out var x) ? x : (new Vector3(float.MaxValue), new Vector3(float.MinValue), 0, 9f, 9f, -9f, -9f);
+            foreach (int i in new[] { a, b, c })
+            {
+                var q = new Vector3(v[i].X, v[i].Y, v[i].Z);
+                cur.Lo = Vector3.Min(cur.Lo, q); cur.Hi = Vector3.Max(cur.Hi, q);
+                if (i < mat.Uvs.Length) { var (u, w) = mat.Uvs[i]; cur.U0 = MathF.Min(cur.U0, u); cur.V0 = MathF.Min(cur.V0, w); cur.U1 = MathF.Max(cur.U1, u); cur.V1 = MathF.Max(cur.V1, w); }
+            }
+            cur.Tris++;
+            comps[r] = cur;
+        }
+        var small = comps.Values.Where(c => { var d = c.Hi - c.Lo; return MathF.Max(d.X, MathF.Max(d.Y, d.Z)) <= maxSize; }).ToList();
+        Console.WriteLine($"{mat.Name}: {comps.Count} pieces, {small.Count} no larger than {maxSize} m");
+        var groups = small.GroupBy(c =>
+        {
+            var d = c.Hi - c.Lo;
+            var dims = new[] { d.X, d.Y, d.Z }.OrderBy(t => t).Select(t => (int)MathF.Round(t * 50)).ToArray();   // 2 cm, any orientation
+            return (c.Tris, dims[0], dims[1], dims[2]);
+        }).Where(g => g.Count() >= 3).OrderByDescending(g => g.Count()).Take(12);
+        foreach (var g in groups)
+        {
+            var c0 = g.First(); var d = c0.Hi - c0.Lo;
+            Console.WriteLine($"   x{g.Count(),-4} {g.Key.Tris,4} tris, {d.X:0.00} x {d.Y:0.00} x {d.Z:0.00} m, uv ({c0.U0:0.000},{c0.V0:0.000})-({c0.U1:0.000},{c0.V1:0.000}), first at ({(c0.Lo.X + c0.Hi.X) / 2:0.0}, {(c0.Lo.Y + c0.Hi.Y) / 2:0.0}, {(c0.Lo.Z + c0.Hi.Z) / 2:0.0})");
+        }
+    }
+    return;
+}
+
+if (cmd == "ddspng")
+{
+    // ddspng <archive.rfa> <entry suffix> <out.png> : a texture from an archive, as a picture (alpha shown as is).
+    var arc = new RefractorFlatArchive(args[1]);
+    var e = arc.Entries.First(x => Fwd(x.Name).EndsWith(args[2], StringComparison.OrdinalIgnoreCase));
+    var t = DdsTexture.Decode(arc.Read(e)) ?? throw new InvalidDataException("not a texture this reader decodes");
+    SavePng(args[3], t.Rgba, t.Width, t.Height);
+    Console.WriteLine($"{Fwd(e.Name)}: {t.Width} x {t.Height} -> {args[3]}");
+    return;
+}
+
 if (cmd == "groundtime")
 {
     // groundtime <ArchivesDir> <levelName> <size...> : how long the traced bake's ground stage takes at each size
@@ -1107,6 +1715,152 @@ if (cmd == "vktrace")
         string png = Path.Combine(outD, lvl + "_vktrace.png");
         SavePng(png, rgba, w, h);
         Console.WriteLine($"picture ({vk.Samples} samples) -> {png}");
+    }
+    return;
+}
+
+if (cmd == "gpubake")
+{
+    // gpubake <level.rfa> <baseArchivesDir> <lights.json | -> [maxMaps] [templateSubstring] [size] : the traced
+    // bake's light gathering on the graphics card against the CPU, on a real level. 1: the same sample points traced
+    // both ways. 2: whole object lightmaps baked both ways (High tier: 3x3 sub-samples, 16 sun / 64 hemisphere rays,
+    // 2 bounces, 2 shadow rays a lamp), compared texel for texel and timed.
+    string levelRfa = args[1], baseDir = args[2];
+    int maxMaps = args.Length > 4 ? int.Parse(args[4]) : 4;
+    string filter = args.Length > 5 ? args[5] : "";
+    int size = args.Length > 6 ? int.Parse(args[6]) : 512;
+    bool Is(string f, string stem) { var n = Path.GetFileNameWithoutExtension(f); return n.Equals(stem, StringComparison.OrdinalIgnoreCase) || (n.StartsWith(stem + "_", StringComparison.OrdinalIgnoreCase) && n[(stem.Length + 1)..].All(char.IsDigit)); }
+    var top = Directory.GetFiles(baseDir, "*.rfa").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+    var modTop = Directory.GetFiles(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(levelRfa))!)!)!, "*.rfa");
+    var levelRfas = new[] { levelRfa };
+    var meshA = top.Where(f => Is(f, "standardMesh") || Is(f, "Objects") || Is(f, "treeMesh")).Concat(modTop.Where(f => Is(f, "Objects") || Is(f, "standardMesh"))).Concat(levelRfas).ToArray();
+    var texA = top.Where(f => Is(f, "texture")).Concat(levelRfas).ToArray();
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var loaded = LevelArchive.FromRfa(levelRfas);
+    var lib = MeshLibrary.Open(meshA);
+    lib.AttachTextures(TextureLibrary.Open(texA));
+    var rig = args[3] == "-" ? null : RefractorForge.Formats.Terrain.LightRig.FromJson(File.ReadAllText(args[3]));
+    var envS = loaded.Environment;
+    var toSun = envS is null ? Vector3.Normalize(new Vector3(-0.5f, 0.8f, -0.35f)) : Vector3.Normalize(new Vector3(envS.SunDirection.X, envS.SunDirection.Y, envS.SunDirection.Z));
+    var day = new Daylight { ToSun = toSun }.Build();
+    var built = LightScene.Build(loaded.Heightmap, loaded.Config, null, loaded.StaticObjects, lib);
+    var scene = built.Scene ?? throw new InvalidOperationException("no geometry");
+    Console.WriteLine($"{Path.GetFileName(levelRfa)}: {built.Stats.TerrainTriangles:N0} terrain + {built.Stats.ObjectTriangles:N0} object triangles, "
+                      + $"{built.Stats.CutoutTriangles:N0} cut-out; {rig?.Lights.Count ?? 0} lamp(s); built in {sw.Elapsed.TotalSeconds:0.0} s");
+    sw.Restart();
+    using var gpu = RefractorForge.VkTrace.VulkanBakeGatherer.Create(scene, day, rig, out var status);
+    if (gpu is null) { Console.WriteLine("NO CARD: " + status); return; }
+    Console.WriteLine($"card: {status}, scene and light on it in {sw.Elapsed.TotalMilliseconds:0} ms");
+    var budget = new LightTracer.Budget(16, 64, 2);
+
+    // ---- 1. the same points both ways ----
+    {
+        var f = scene.ExportFlat();
+        var rnd = new Random(7);
+        int n = 8192;
+        var pos = new Vector3[n]; var nrm = new Vector3[n];
+        for (int i = 0; i < n; i++)
+        {
+            // Half on objects, half anywhere; a point a hair off the side the mesh faces.
+            int t = i % 2 == 0 && f.A.Length > built.Stats.TerrainTriangles
+                ? built.Stats.TerrainTriangles + rnd.Next(f.A.Length - built.Stats.TerrainTriangles) : rnd.Next(f.A.Length);
+            float u = (float)rnd.NextDouble(), v = (float)rnd.NextDouble();
+            if (u + v > 1f) { u = 1f - u; v = 1f - v; }
+            var nn = Vector3.Cross(f.E1[t], f.E2[t]);
+            nn = nn.LengthSquared() > 1e-12f ? -Vector3.Normalize(nn) : Vector3.UnitY;
+            nrm[i] = nn;
+            pos[i] = f.A[t] + f.E1[t] * u + f.E2[t] * v + nn * 0.01f;
+        }
+        var cmp = BakeGatherCheck.Compare(gpu, scene, day, rig, pos, nrm, budget, 2);
+        if (cmp is not { } c) { Console.WriteLine("points: the card FAILED: " + gpu.Failure); return; }
+        Console.WriteLine($"points ({n}, a third with the hemisphere): sun differs on {c.SunMismatch:P2}, sky + bounce + lamps differ by {c.SoftError:P2} -> {(c.Ok ? "AGREE" : "DISAGREE")}; "
+                          + $"CPU {c.CpuMs:0} ms, card {c.GpuMs:0} ms ({c.CpuMs / Math.Max(c.GpuMs, 0.01f):0.0}x)");
+    }
+
+    // ---- 2. whole lightmaps both ways ----
+    var cpuPh = new ObjectLightmapBaker.Physical(scene, day, default, budget);
+    var gpuPh = cpuPh with { Gpu = gpu };
+    int done = 0; double cpuT = 0, gpuT = 0;
+    foreach (var o in loaded.StaticObjects.Objects)
+    {
+        if (done >= maxMaps) break;
+        if (filter.Length > 0 && !o.Template.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+        MeshLibrary.Mesh? mesh = null; string? meshName = null;
+        foreach (var mn in lib.LodGeometryNames(o.Template))
+            if (lib.TryGet(mn, out var m) && m.LightmapUvs is not null) { mesh = m; meshName = mn; break; }
+        if (mesh is null) continue;
+        var world = LevelScene.MeshWorld(o);
+        var ph1 = cpuPh with { VertexLit = mesh.VertexLit }; var ph2 = gpuPh with { VertexLit = mesh.VertexLit };
+        sw.Restart();
+        var a = ObjectLightmapBaker.BakePhysical(mesh, world, size, 3, ph1, rig, 2);
+        double ta = sw.Elapsed.TotalSeconds; sw.Restart();
+        var b = ObjectLightmapBaker.BakePhysical(mesh, world, size, 3, ph2, rig, 2);
+        double tb = sw.Elapsed.TotalSeconds;
+        if (a is null || b is null) { Console.WriteLine($"  {meshName}: no unwrap"); continue; }
+        int texels = a.Map.Width * a.Map.Height; double sum = 0; int over8 = 0, maxD = 0;
+        for (int i = 0; i < texels; i++)
+        {
+            int d = 0;
+            for (int ch = 0; ch < 3; ch++) d = Math.Max(d, Math.Abs(a.Map.Rgba[i * 4 + ch] - b.Map.Rgba[i * 4 + ch]));
+            sum += d; maxD = Math.Max(maxD, d); if (d > 8) over8++;
+        }
+        cpuT += ta; gpuT += tb; done++;
+        Console.WriteLine($"  {meshName} @ {(int)o.Position.X},{(int)o.Position.Y},{(int)o.Position.Z} ({size}px, colour {a.Colour}/{b.Colour}): "
+                          + $"CPU {ta:0.0} s, card {tb:0.0} s ({ta / Math.Max(tb, 1e-3):0.0}x); texels differ by {sum / texels:0.00} of 255 on average, "
+                          + $"{over8 * 100.0 / texels:0.00}% by more than 8, most {maxD}");
+        if (done == 1)
+        {
+            SavePng(Path.Combine(Path.GetTempPath(), "gpubake_cpu.png"), a.Map.Rgba, a.Map.Width, a.Map.Height);
+            SavePng(Path.Combine(Path.GetTempPath(), "gpubake_gpu.png"), b.Map.Rgba, b.Map.Width, b.Map.Height);
+        }
+    }
+    if (done > 0) Console.WriteLine($"{done} map(s): CPU {cpuT:0.0} s, card {gpuT:0.0} s ({cpuT / Math.Max(gpuT, 1e-3):0.0}x); card failure: {gpu.Failure ?? "none"}");
+
+    // ---- 2b. where a lamp-lit map's light comes from (lampshare): direct lamps, their bounce, and the rest ----
+    if (Environment.GetEnvironmentVariable("RF_LAMPSHARE") == "1" && rig is not null)
+    {
+        foreach (var o in loaded.StaticObjects.Objects)
+        {
+            if (filter.Length > 0 && !o.Template.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+            MeshLibrary.Mesh? mesh = null;
+            foreach (var mn in lib.LodGeometryNames(o.Template))
+                if (lib.TryGet(mn, out var m) && m.LightmapUvs is not null) { mesh = m; break; }
+            if (mesh is null) continue;
+            var world = LevelScene.MeshWorld(o);
+            double Mean(Texture2D t, int ch) { double s2 = 0; int n2 = 0; for (int i = 0; i < t.Width * t.Height; i++) { int v = t.Rgba[i * 4 + ch]; if (t.Rgba[i * 4 + 3] == 0) continue; s2 += v; n2++; } return n2 == 0 ? 0 : s2 / n2; }
+            string Row(string what, ObjectLightmapBaker.PhysicalMap? pm) => pm is null ? what + ": -" : $"{what}: mean R {Mean(pm.Map, 0):0.0} G {Mean(pm.Map, 1):0.0} B {Mean(pm.Map, 2):0.0}";
+            var full = ObjectLightmapBaker.BakePhysical(mesh, world, size, 3, cpuPh with { VertexLit = mesh.VertexLit, Gpu = gpu }, rig, 2);
+            using var g0 = RefractorForge.VkTrace.VulkanBakeGatherer.Create(scene, day, rig, out _);
+            var noBounce = ObjectLightmapBaker.BakePhysical(mesh, world, size, 3, cpuPh with { VertexLit = mesh.VertexLit, Gpu = g0, Budget = budget with { Bounces = 0 } }, rig, 2);
+            using var g1 = RefractorForge.VkTrace.VulkanBakeGatherer.Create(scene, day, null, out _);
+            var noLamps = ObjectLightmapBaker.BakePhysical(mesh, world, size, 3, cpuPh with { VertexLit = mesh.VertexLit, Gpu = g1 }, null, 2);
+            Console.WriteLine(Row("lamps + their bounce", full)); Console.WriteLine(Row("lamps, no bounce    ", noBounce)); Console.WriteLine(Row("no lamps           ", noLamps));
+            break;
+        }
+        return;
+    }
+
+    // ---- 3. many maps at once, as the editor bakes them (one map a thread) ----
+    int par = args.Length > 7 ? int.Parse(args[7]) : 0;
+    if (par > 0)
+    {
+        var jobs = new List<(MeshLibrary.Mesh Mesh, Matrix4x4 World)>();
+        foreach (var o in loaded.StaticObjects.Objects)
+        {
+            if (jobs.Count >= par) break;
+            foreach (var mn in lib.LodGeometryNames(o.Template))
+                if (lib.TryGet(mn, out var m) && m.LightmapUvs is not null) { jobs.Add((m, LevelScene.MeshWorld(o))); break; }
+        }
+        double Run(ObjectLightmapBaker.Physical ph)
+        {
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            Parallel.For(0, jobs.Count, i => ObjectLightmapBaker.BakePhysical(jobs[i].Mesh, jobs[i].World, size, 3, ph with { VertexLit = jobs[i].Mesh.VertexLit }, rig, 2));
+            return t.Elapsed.TotalSeconds;
+        }
+        double g0 = gpu.GpuMs;
+        double tg = Run(gpuPh);
+        double tc = Run(cpuPh);
+        Console.WriteLine($"{jobs.Count} maps in parallel at {size}px: CPU {tc:0.0} s, card {tg:0.0} s ({tc / Math.Max(tg, 1e-3):0.0}x); the card itself was busy {(gpu.GpuMs - g0) / 1000:0.0} s of that (sun + lamps {gpu.PassMs.Sun / 1000:0.0} s, hemisphere {gpu.PassMs.Hemi / 1000:0.0} s, all calls)");
     }
     return;
 }

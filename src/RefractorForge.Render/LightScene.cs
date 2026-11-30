@@ -216,8 +216,7 @@ public static class LightScene
         for (int oi = 0; oi < objs.Objects.Count; oi++)
         {
             var o = objs.Objects[oi];
-            var meshName = meshes.LodGeometryNames(o.Template).FirstOrDefault();
-            if (meshName is null || !meshes.TryGet(meshName, out var m)) continue;
+            if (!meshes.TryGetSceneMesh(o.Template, out var m)) continue;
             var world = LevelScene.MeshWorld(o);
             var pos = m.Positions; var uvs = m.Uvs;
             for (int pi = 0; pi < m.Parts.Length; pi++)

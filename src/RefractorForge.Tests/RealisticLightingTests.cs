@@ -104,7 +104,7 @@ public class RealisticLightingTests
 
     // A floor 8 m square (lightmap left half) with a roof over its western half, 3 m up (lightmap right half). Both
     // wound the way Refractor winds: clockwise seen from above, so cross(b-a, c-a) points down and "out" is up.
-    private static MeshLibrary.Mesh FloorAndRoof(bool emptyUvs = false)
+    internal static MeshLibrary.Mesh FloorAndRoof(bool emptyUvs = false)
     {
         var pos = new Vector3[]
         {
@@ -119,7 +119,7 @@ public class RealisticLightingTests
         return new MeshLibrary.Mesh(pos, new Vector2[8], new[] { new MeshLibrary.MaterialPart(idx, Vector3.One, null, false) }) { LightmapUvs = lm };
     }
 
-    private static RayScene SceneOf(MeshLibrary.Mesh m, float groundHalf = 200f)
+    internal static RayScene SceneOf(MeshLibrary.Mesh m, float groundHalf = 200f)
     {
         var tris = new List<(Vector3, Vector3, Vector3)>();
         var alb = new List<Vector3>();

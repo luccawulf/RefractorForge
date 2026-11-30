@@ -644,11 +644,15 @@ public static class LevelSaver
         GrowthMaps? growth = null, LightmapShadowBits? shadow = null, TerrainConfig? terrainConfig = null,
         IEnumerable<(string Name, byte[] Bytes)>? extraFiles = null,
         IEnumerable<(string RelPath, byte[] Bytes)>? newEntries = null,
-        string? gameplayMode = null)
+        string? gameplayMode = null, Func<string, bool>? drop = null)
     {
         var arch = new RefractorFlatArchive(originalRfaPath);
         var (repl, names) = BuildReplacements(arch, so, heightmap, material, gameplay, growth, shadow, terrainConfig, extraFiles, newEntries, gameplayMode);
-        RefractorFlatArchive.RepackToFile(outRfaPath, arch, repl);   // stream: a huge base archive won't fit in one byte[]
+        // drop: entries to leave out - a lightmap written as .dds takes its old .tga twin with it (the game reads the
+        // .dds when both are there, so a stale one would win over every later .tga bake).
+        Func<string, bool>? dropUnreplaced = drop is null ? null
+            : n => drop(n) && !repl.Keys.Any(k => RefractorFlatArchive.NameComparer.Equals(k, n));
+        RefractorFlatArchive.RepackToFile(outRfaPath, arch, repl, dropUnreplaced);   // stream: a huge base archive won't fit in one byte[]
         return names;
     }
 

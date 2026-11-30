@@ -36,6 +36,10 @@ public static partial class ObjectLightmapBaker
         /// channel, and adds no light of its own (<see cref="EngineLight.Bf1942"/>, measured), so the map is simply
         /// half of what the screen should show, in colour. <see cref="Colours"/> plays no part.</summary>
         public bool Bf1942 { get; init; }
+
+        /// <summary>Trace the sample points here instead of on the CPU - the graphics card. It must have been
+        /// prepared with this record's scene, light and lamps; when it fails a batch, that batch goes to the CPU.</summary>
+        public IBakeGatherer? Gpu { get; init; }
     }
 
     /// <summary>A traced lightmap and how well the engine can show what was traced.</summary>
@@ -105,7 +109,11 @@ public static partial class ObjectLightmapBaker
         var sunOnly = new LightTracer.Budget(sunPer, 0, ph.Budget.Bounces);
         var withSoft = new LightTracer.Budget(sunPer, Math.Max(1, ph.Budget.HemiSamples), ph.Budget.Bounces);
         int stride = Math.Clamp(ph.SoftStride, 1, 4);
-        var chunk = new SampleChunk(16384);
+        // The card wants big batches - one hand-over costs about as much as tracing a few thousand points - so a
+        // GPU bake hands it four times the CPU's.
+        var gpu = ph.Gpu;
+        var chunk = new SampleChunk(gpu is not null ? 65536 : 16384);
+        Vector3[]? gPos = null, gLamp = null;
         var skyRgb = chunk.SkyRgb;
         float offset = MathF.Max(ph.SurfaceOffset, 0f);
 
@@ -113,6 +121,17 @@ public static partial class ObjectLightmapBaker
         {
             if (chunk.Count == 0) return;
             if (cancel.IsCancellationRequested) { chunk.Clear(); return; }
+            bool onCard = false;
+            if (gpu is not null)
+            {
+                gPos ??= new Vector3[chunk.Capacity]; gLamp ??= new Vector3[chunk.Capacity];
+                for (int i = 0; i < chunk.Count; i++) gPos[i] = chunk.Position[i] + chunk.Normal[i] * offset;
+                // TexelSeed carries the soft mark (1 = trace the hemisphere), as below.
+                onCard = gpu.Gather(chunk.Count, gPos, chunk.Normal, chunk.SubSeed, chunk.TexelSeed, withSoft, lamps ? lampSamples : 0,
+                                    chunk.Sun, skyRgb, chunk.Bounce, gLamp);
+                if (onCard) for (int i = 0; i < chunk.Count; i++) chunk.Lamp[i] = gLamp[i];
+            }
+            if (!onCard)
             try
             {
                 Parallel.For(0, chunk.Count, new ParallelOptions { CancellationToken = cancel }, i =>
@@ -205,7 +224,28 @@ public static partial class ObjectLightmapBaker
         if (stride > 1)
         {
             var orphans = FillSoft(softR, softG, softB, softCnt, cover, texelPos, texelNrm, size);
-            if (orphans.Count > 0 && !cancel.IsCancellationRequested)
+            bool orphansOnCard = false;
+            if (orphans.Count > 0 && gpu is not null && !cancel.IsCancellationRequested)
+            {
+                int on = orphans.Count;
+                var oPos = new Vector3[on]; var oNrm = new Vector3[on]; var oSeed = new uint[on]; var oSoft = new uint[on];
+                var oSun = new float[on]; var oSky = new Vector3[on]; var oInd = new Vector3[on]; var oLamp = new Vector3[on];
+                for (int j = 0; j < on; j++)
+                {
+                    int o = orphans[j];
+                    oPos[j] = texelPos[o] + texelNrm[o] * offset; oNrm[j] = texelNrm[o];
+                    oSeed[j] = LightTracer.Mix((uint)o, 0x51F15EEDu); oSoft[j] = 1u;
+                }
+                orphansOnCard = gpu.Gather(on, oPos, oNrm, oSeed, oSoft, new LightTracer.Budget(0, withSoft.HemiSamples, withSoft.Bounces), 0,
+                                           oSun, oSky, oInd, oLamp);
+                if (orphansOnCard)
+                    for (int j = 0; j < on; j++)
+                    {
+                        var sv = oSky[j] + oInd[j];
+                        softR[orphans[j]] = sv.X; softG[orphans[j]] = sv.Y; softB[orphans[j]] = sv.Z;
+                    }
+            }
+            if (orphans.Count > 0 && !orphansOnCard && !cancel.IsCancellationRequested)
             {
                 try
                 {
@@ -230,9 +270,7 @@ public static partial class ObjectLightmapBaker
         if (ph.DenoiseIterations > 0)
         {
             var dn = new Advanced(DenoiseIterations: ph.DenoiseIterations, DenoiseEdgeSensitivity: 0.05f);
-            Denoise(softR, cover, texelPos, texelNrm, size, dn);
-            Denoise(softG, cover, texelPos, texelNrm, size, dn);
-            Denoise(softB, cover, texelPos, texelNrm, size, dn);
+            DenoiseRgb(softR, softG, softB, cover, texelPos, texelNrm, size, dn);
         }
         if (cancel.IsCancellationRequested) return null;
 
@@ -253,7 +291,10 @@ public static partial class ObjectLightmapBaker
             var e = day.SunIrradiance * (MathF.Max(0f, Vector3.Dot(nrm, day.ToSun)) * sunVis[i])
                     + new Vector3(softR[i], softG[i], softB[i]);
             if (lamps) e += new Vector3(lampR![i], lampG![i], lampB![i]);
-            var want = day.ToDisplay(e);
+            // Light brighter than the engine can show keeps its colour: scaled down as a whole, not cut per channel,
+            // which turned an over-bright orange lamp red, yellow or white depending on which channels overshot.
+            var shownRaw = day.ToDisplay(e);
+            var want = FitHue(shownRaw);
             if (ph.Bf1942)
             {
                 // The map IS the light, halved: nothing to invert, no floor, and only one way to miss - a texel
@@ -261,7 +302,7 @@ public static partial class ObjectLightmapBaker
                 var map = EngineLight.Bf1942.SolveLightmap(want);
                 inten[i] = map.X; outG![i] = map.Y; outB![i] = map.Z;
                 sum += EngineLight.Luma(map);
-                if (MathF.Max(want.X, MathF.Max(want.Y, want.Z)) > 1.01f) atCeil++;
+                if (MathF.Max(shownRaw.X, MathF.Max(shownRaw.Y, shownRaw.Z)) > 1.01f) atCeil++;
                 err += MathF.Abs(MathF.Min(1f, EngineLight.Luma(want)) - EngineLight.Luma(EngineLight.Bf1942.Lightmapped(map)));
                 continue;
             }
@@ -270,8 +311,10 @@ public static partial class ObjectLightmapBaker
                 var part = mesh.Parts[texelPart[i]];
                 var pm = new EngineLight.Material(part.Diffuse, Vector3.One, part.SelfIllum) { VertexLit = true };
                 var v = EngineLight.Lights(nrm, day.ToSun, ph.Colours, pm);
-                var over = Vector3.Max(Vector3.Min(want, Vector3.One) - ph.Colours.LmAmbient, Vector3.Zero);
-                var map = Vector3.Clamp(over / Vector3.Max(v, new Vector3(EngineLight.MinLights)), Vector3.Zero, Vector3.One);
+                var over = Vector3.Max(want - ph.Colours.LmAmbient, Vector3.Zero);
+                // Per channel the solve can still ask for more than 1 where the vertex colour is weak in one channel;
+                // scaling the whole texel back keeps (map x vertex colour), the part this map controls, in hue.
+                var map = FitHue(Vector3.Max(over / Vector3.Max(v, new Vector3(EngineLight.MinLights)), Vector3.Zero));
                 inten[i] = map.X; outG![i] = map.Y; outB![i] = map.Z;
                 sum += EngineLight.Luma(map);
                 var shown = EngineLight.Lightmapped(map, nrm, day.ToSun, ph.Colours, pm);
@@ -280,11 +323,12 @@ public static partial class ObjectLightmapBaker
                 err += MathF.Abs(lw - ls);
                 continue;
             }
-            float p = EngineLight.SolvePrelight(want, nrm, day.ToSun, ph.Colours, m);
+            // A grey map has no hue to keep: it solves for the unscaled light, as it always did.
+            float p = EngineLight.SolvePrelight(shownRaw, nrm, day.ToSun, ph.Colours, m);
             inten[i] = p; sum += p;
-            float reach = EngineLight.OutOfReach(want, nrm, day.ToSun, ph.Colours, m);
+            float reach = EngineLight.OutOfReach(shownRaw, nrm, day.ToSun, ph.Colours, m);
             if (reach < -0.01f) atFloor++; else if (reach > 0.01f) atCeil++;
-            err += MathF.Abs(MathF.Min(1f, EngineLight.Luma(want)) - EngineLight.Luma(EngineLight.Lightmapped(p, nrm, day.ToSun, ph.Colours, m)));
+            err += MathF.Abs(MathF.Min(1f, EngineLight.Luma(shownRaw)) - EngineLight.Luma(EngineLight.Lightmapped(p, nrm, day.ToSun, ph.Colours, m)));
         }
 
         if (outG is not null) { Dilate(outG, (bool[])cover.Clone(), size); Dilate(outB!, (bool[])cover.Clone(), size); }

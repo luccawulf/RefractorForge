@@ -451,8 +451,8 @@ Where the sections below name "the Realistic Lighting window" or "Night Lighting
     - bake afterwards with the **Realistic** quality: such a copy's lightmap is solved per colour channel and
       written as a 24-bit file, so a lamp's colour and the light inside a hangar reach the game;
     - a 24-bit lightmap costs the game about four times the memory of an 8-bit one, and a level with too many
-      does not load. The bake keeps them within 750 MB: a map with no colour in it is written 8-bit, and the
-      largest of the rest are halved until they fit. The bake summary says how many were reduced;
+      does not load. The bake keeps them within the level's **Lightmap budget (MB)** (Lighting ▸ Bake - traced; 400 by default, saved with the level's lights): a map with no colour in it is written 8-bit, and the
+      largest of the rest are halved until they fit. The bake summary says how many were reduced. The colour maps are 24-bit `.tga`, which keeps their colour exact (DXT1 `.dds` was tried: the game reads it, but its compression tinted dark gradients). The stock game runs out of room near 2 GB; with the `.mem4gb` patch on `BfVietnam.exe` (`tools/bfv_mem4gb`) it can use 4 GB, so the budget can go higher - raise it a step at a time and load the level twice;
     - a level whose copies were made the older way shows **Rebuild the existing copies**;
     - what it costs: the copies lose their specular highlight and normal map, and about 3 in 100 retail meshes
       (ones that will not unwrap, and triangle strips) cannot be converted and stay as they were;
@@ -582,6 +582,12 @@ so you can keep selecting things.
 
 It replaces what earlier lighting bakes put in the ground. **Z** undoes the ground; **Ctrl+S** writes everything.
 
+**Use the graphics card** (on by default) traces the object lightmaps' rays on a dedicated card with hardware ray
+tracing - an RTX card. On al_vietnas with an RTX 4060 laptop GPU a High bake of its 1970 maps takes about 5 minutes
+instead of about 45, and Draft 13 s instead of 85. Every bake first traces a few thousand points of the level both
+ways and uses the card only if it matches the CPU (the line under the bake buttons says which ran, and why); if the
+card fails partway the rest goes to the CPU. An integrated GPU is never used. The ground stage still runs on the CPU.
+
 After a bake **Viewport shows the game's lighting** is on: the viewport draws the level with the game's own formula,
 so what you fly through is what the game shows. Turn it off for the editor's always-readable light.
 
@@ -591,6 +597,11 @@ walls and eaves beside them. They join the moonlight the way light does, so a la
 and a lamp in darkness is exactly as bright as you set it. On a level lit by lamps the two engine lights take the
 lamps' colour, because a lightmap can scale the engine's light but not recolour it: otherwise a sodium lamp would
 light a wall moon-blue.
+
+**Lamp bounce (%)** (Lighting ▸ Lamps) sets how much of that bounce the bake keeps. In a closed space the walls pass a
+lamp's light on - the al_vietnas sewer comes out about 60% brighter with full bounce than its lamps alone light it,
+which is brighter than the lamp preview shows before a bake. 100% is physical; 0% bakes only the lamps' direct light,
+as the preview shows it. The sun's and sky's bounce are not affected, and the traced view follows the same setting.
 
 **What the engine cannot show**, whatever is baked — the summary after a bake counts the first two:
 
@@ -608,6 +619,22 @@ itself into the maps, in colour (24-bit) - none of the limits above apply to it:
 lamp's colour all come out as traced. Everything without a lightmap unwrap - most props on a retail level, soldiers,
 vehicles - is lit by the level's sun and its two ambients, unshadowed; the bake sets those to the pair closest to
 the daylight. The ground is baked the same way as on BfVietnam.
+
+**Lights in BfVietnam tunnels.** Tick *Place underground (tunnels)* in the Lamps section, fly the camera into the
+tunnel and press *Add at camera*: the light goes exactly where the camera is. A tunnel light's height is set as
+*Depth below the surface*, it lights the tunnel's objects and not the terrain above, and both bakes let it reach
+them (the classic bake used to treat everything under the terrain as solid rock). An existing light can be moved
+down with its *Underground (tunnel)* box. Dragging a tunnel light's marker slides it along at its own height (the
+terrain is overhead, so it does not follow the ground); Shift-drag moves it up and down. For an exact spot, type it
+into the selected light's *X - east*, *Y - height* and *Z - north* boxes (world metres, the same numbers as *Cam* in
+the status bar); with several lights selected they all move by the same amount.
+
+**Lights at the bulbs modelled into an object.** *Under lamp objects* also finds the light fittings that are part of
+a bigger object's mesh - a part whose texture is named as a light (light, lamp, bulb, lantern), split into its
+separate small pieces - and puts a light of the chosen preset at each one, 15 cm (half a foot) out from the fitting,
+away from the wall or ceiling it hangs on, so the light falls into the room and not into the wall. BfVietnam's sewer
+(`o_sewers_a`) gets 48, one per ceiling and wall lamp, and those under the terrain become tunnel lights. Pressing it
+again adds nothing where a light already sits, and moves out any fitting light still at a fitting's middle.
 
 **How sharp a baked shadow can be.** At Good and High the traced bake traces the sun's shadow on the ground at the
 ground picture's own resolution - 25 cm a texel on a 2 km level, the same as the game's shadow bits (Draft uses 50 cm
@@ -635,6 +662,55 @@ game's lighting*, returns the viewport to the baked picture.
 
 **Bake Object Lightmaps** offers *Realistic lighting* as its top quality on both games: the object lightmaps alone,
 by this window's light, with the ground left as it is.
+
+**Colour that stays the colour of the lamp.** Light brighter than the game can show is scaled down as a whole, so an
+over-bright orange lamp stays orange instead of turning red, yellow or white, and the bake's smoothing treats the
+three colours together, so shadow edges no longer grow green or magenta fringes. Lamps that are much too strong
+still flatten everything near them to the brightest the engine shows: if a lamp-lit room looks flat, lower the
+lamps' intensity and bake again.
+
+**Is Ultra sharper than High?** No. Both bake at the same lightmap resolution (40 texels a metre, 1024 across at
+most); Ultra traces more rays, which makes soft light and noise smoother - it shows outdoors in sky light and soft sun
+shadows, hardly at all in a room lit by lamps. To make lightmaps sharper, give an object more texels: raise the
+*Lightmap budget (MB)*, or split a big object (below).
+
+---
+
+### Big interiors: one object, several lightmaps (command line)
+
+The game gives every mesh ONE lightmap of at most 1024 x 1024 (2048 crashes it). A small building gets 10-25 texels a
+metre from that; a 300 m sewer with 58,000 m² of surface gets under 3, so a stair tread is one row of texels and its
+light looks random. Cutting the mesh into pieces gives each piece its own map:
+
+```
+lightcal split      <level.rfa> <mesh> <pieces> <outDir>      # cut, unwrap each piece, check every triangle is kept
+lightcal applysplit <Objects.con> <Geometries.con> <mesh> <pieces> <level> <baseSub> <outDir>
+lightcal put        <level.rfa> <path>=<file> ... --write    # put the pieces and the scripts into the level
+```
+
+- The pieces hold exactly the original triangles (the split checks this); each gets a fresh unwrap with gaps between
+  its patches, so no texel is shared by two surfaces. Detail grows with the square root of the count: 32 pieces took
+  `o_sewers_a` from 2.7 to 8-18 texels a metre, for 99 MB of 24-bit lightmaps.
+- The object keeps its template name (anything bound to it by name - an underground map - still finds it) and piece 0
+  carries ALL its collision; the other pieces are drawn-only children at its origin.
+- The split is written into the lightmap-ready copies' list, so *Make lightmap-ready* keeps it split every time it
+  runs. Bake as usual afterwards: every piece gets its own map, in the viewport and in the game.
+
+### Lamp glass that glows (command line)
+
+A lightmap cannot make a lamp's glass shine. `lightcal fitglow` builds a glow object out of the lamp mesh's OWN glass
+faces - the faces of a glass or light material where the texture underneath is pale - in the light's colour, and
+places it with every lamp of that type:
+
+```
+lightcal fitglow <level.rfa> <lamp template> <lamp mesh> <lamp texture.png> <r> <g> <b> <outDir>
+```
+
+Each glow is the glass itself lit up (dark bars and frames painted on the texture stay dark) plus a faint, slightly
+larger halo that hugs the shape, drawn with the game's additive glow material and one-sided like the glass, so a
+street lamp's lens shines from below and not through its housing. Running it again replaces the earlier glow. On
+al_vietnas: the street lamps' lenses (`dc_streetlamp2`, 11 lamps) and the sewer's 48 caged globes. (The editor's own
+viewport draws every material two-sided, so seen from above it shows the halo the game hides.)
 
 ---
 

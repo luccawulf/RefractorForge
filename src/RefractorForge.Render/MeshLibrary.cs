@@ -69,6 +69,11 @@ public sealed class MeshLibrary
         public Vector3 SelfIllum { get; init; }
         /// <summary>The shader's <c>materialAmbient</c> (1 when unstated) - what scales the level's ambient.</summary>
         public Vector3 Ambient { get; init; } = Vector3.One;
+        /// <summary>In an assembled object, the mesh this part came from when that mesh sits at the object's origin -
+        /// the name the game files ITS lightmap under (<c>&lt;mesh&gt;_&lt;x&gt;-&lt;y&gt;-&lt;z&gt;.tga</c>). Each child mesh of a
+        /// Bundle has its own unwrap and its own map, so the viewport must not hand one map to all of them (a sewer
+        /// split into 32 pieces drew in square blocks that way). Null: use the object's own map.</summary>
+        public string? LightmapKey { get; init; }
     }
 
     /// <summary>A flattened, render-ready mesh: engine-space positions, per-vertex UVs, and per-material parts.</summary>
@@ -664,7 +669,11 @@ public sealed class MeshLibrary
 
     /// <summary>One geometry of an assembled vehicle: a resolved mesh and its transform relative to the
     /// vehicle origin (parts are positioned/rotated by the vehicle's Objects.con hierarchy).</summary>
-    public sealed record VehiclePart(Mesh Mesh, Matrix4x4 Local);
+    public sealed record VehiclePart(Mesh Mesh, Matrix4x4 Local)
+    {
+        /// <summary>The mesh (geometry file) this part was resolved from, for <see cref="MaterialPart.LightmapKey"/>.</summary>
+        public string? Geometry { get; init; }
+    }
 
     /// <summary>
     /// Assemble a complete vehicle from its <c>Objects.con</c> part hierarchy: walk the
@@ -967,7 +976,8 @@ public sealed class MeshLibrary
                 // `with`, not a field-by-field rebuild: listing the fields here silently DROPPED every render
                 // state added later, so a vehicle's glass lost its opacity and its depthWrite while the same
                 // material on a static object kept them. Only the indices are rebased.
-                mats.Add(mp with { Indices = idx });
+                // A part at the object's origin is lit by its own mesh's map, which carries the object's position.
+                mats.Add(mp with { Indices = idx, LightmapKey = vp.Geometry is { Length: > 0 } && vp.Local.IsIdentity ? vp.Geometry : mp.LightmapKey });
             }
         }
         return mats.Count > 0
@@ -1044,6 +1054,22 @@ public sealed class MeshLibrary
     /// <c>O_HueHouse_B_M2_&lt;pos&gt;.tga</c>, one per LOD, each on that LOD mesh's own unwrap; a file named after the
     /// placed template is never read. A plain single-geometry template yields its one mesh. Children placed at an
     /// offset inside a Bundle are left out (the engine would name those by their own position).</summary>
+    /// <summary>
+    /// The mesh a placed template is DRAWN with, in the object's own space: a Bundle with all its children in place (a
+    /// split sewer's 32 pieces, its lamp fittings), a LodObject's first alternative, else its single mesh - what the
+    /// viewport shows. Everything that traces the level (the bakes' ray scene, the traced views, sun shadows) uses
+    /// this. It used the first LOD geometry alone, so a Bundle's children were not there to light or to block light:
+    /// the split sewer vanished from the traced view but for piece 0, and its other 31 pieces cast no shadow in a bake.
+    /// </summary>
+    public bool TryGetSceneMesh(string template, out Mesh mesh)
+    {
+        if (TryGetStaticAssembled(template, out var a) && a is not null) { mesh = a; return true; }
+        var name = LodGeometryNames(template).FirstOrDefault();
+        if (name is not null && TryGet(name, out var m) && m is not null) { mesh = m; return true; }
+        mesh = null!;
+        return false;
+    }
+
     public IReadOnlyList<string> LodGeometryNames(string template)
     {
         var res = new List<string>();
@@ -1451,7 +1477,7 @@ public sealed class MeshLibrary
                 // Resolve the geometry: first as a GeometryTemplate alias -> .sm file, else by the name itself.
                 string meshName = geoFiles.TryGetValue(g, out var file) ? file : g;
                 if ((TryGet(meshName, out var m) || TryGet(g, out m)) && m is not null)
-                    acc.Add(new VehiclePart(RestPosed(m, meshName, tpl.Skeleton) ?? RestPosed(m, g, tpl.Skeleton) ?? m, parent));
+                    acc.Add(new VehiclePart(RestPosed(m, meshName, tpl.Skeleton) ?? RestPosed(m, g, tpl.Skeleton) ?? m, parent) { Geometry = LeafStem(meshName) });
             }
 
             var children = tpl.Children;

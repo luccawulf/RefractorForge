@@ -316,12 +316,8 @@ public static partial class ObjectLightmapBaker
         if (cancel.IsCancellationRequested) return null;
         if (advanced is { DenoiseIterations: > 0 } dn && texelPos is not null)
         {
-            Denoise(inten, cover, texelPos, texelNrm!, size, dn);
-            if (colour)
-            {
-                Denoise(intenG, cover, texelPos, texelNrm!, size, dn);
-                Denoise(intenB, cover, texelPos, texelNrm!, size, dn);
-            }
+            if (colour) DenoiseRgb(inten, intenG, intenB, cover, texelPos, texelNrm!, size, dn);
+            else Denoise(inten, cover, texelPos, texelNrm!, size, dn);
         }
 
         // Spread into the UV gutter so seams don't bleed black. Dilate fills `cover` as it goes, so each channel
@@ -336,6 +332,11 @@ public static partial class ObjectLightmapBaker
         var rgba = new byte[size * size * 4];
         for (int i = 0; i < size * size; i++)
         {
+            if (colour)
+            {
+                var c = FitHue(new Vector3(inten[i], intenG[i], intenB[i]));
+                inten[i] = c.X; intenG[i] = c.Y; intenB[i] = c.Z;
+            }
             rgba[i * 4] = (byte)Math.Clamp((int)(inten[i] * 255f + 0.5f), 0, 255);
             rgba[i * 4 + 1] = (byte)Math.Clamp((int)(intenG[i] * 255f + 0.5f), 0, 255);
             rgba[i * 4 + 2] = (byte)Math.Clamp((int)(intenB[i] * 255f + 0.5f), 0, 255);
@@ -463,6 +464,63 @@ public static partial class ObjectLightmapBaker
                             acc += src[o1] * w; wsum += w;
                         }
                     if (wsum > 1e-6f) v[o0] = acc / wsum;
+                }
+        }
+    }
+
+    /// <summary>A colour whose brightest channel is over 1 scaled down as a whole until it is 1, so it keeps its hue.
+    /// Clamping each channel on its own turns an over-bright orange (2, 1.2, 0) into yellow (1, 1, 0).</summary>
+    public static Vector3 FitHue(Vector3 c)
+    {
+        float mx = MathF.Max(c.X, MathF.Max(c.Y, c.Z));
+        return mx > 1f ? c / mx : c;
+    }
+
+    /// <summary>
+    /// <see cref="Denoise"/> for a colour map: ONE edge decision per tap, from the largest difference in any channel,
+    /// applied to all three. Filtering the channels separately let each find its own edges - at a shadow line red
+    /// jumped enough to stop the filter while green slipped under the threshold and smeared across, leaving green
+    /// fringes on the dark side and red or magenta ones on the bright side.
+    /// </summary>
+    private static void DenoiseRgb(float[] r, float[] g, float[] b, bool[] cover, Vector3[] pos, Vector3[] nrm, int size, Advanced o)
+    {
+        int iterations = Math.Clamp(o.DenoiseIterations, 1, 5);
+        float nrmPower = MathF.Max(o.DenoiseNormalSharpness, 1f);
+        float footprint = TexelFootprint(cover, pos, size);
+        float posSigma = MathF.Max(o.DenoiseTexelRadius * footprint, 1e-4f);
+        float valSigma = MathF.Max(o.DenoiseEdgeSensitivity, 1e-4f);
+        ReadOnlySpan<float> kernel = stackalloc float[5] { 1f / 16f, 4f / 16f, 6f / 16f, 4f / 16f, 1f / 16f };
+        var sr = new float[r.Length]; var sg = new float[g.Length]; var sb = new float[b.Length];
+
+        for (int it = 0; it < iterations; it++)
+        {
+            Array.Copy(r, sr, r.Length); Array.Copy(g, sg, g.Length); Array.Copy(b, sb, b.Length);
+            int step = 1 << it;
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    int o0 = y * size + x;
+                    if (!cover[o0]) continue;
+                    var p0 = pos[o0]; var n0 = nrm[o0];
+                    float ar = 0f, ag = 0f, ab = 0f, wsum = 0f;
+                    for (int dy = -2; dy <= 2; dy++)
+                        for (int dx = -2; dx <= 2; dx++)
+                        {
+                            int nx = x + dx * step, ny = y + dy * step;
+                            if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+                            int o1 = ny * size + nx;
+                            if (!cover[o1]) continue;
+                            float w = kernel[dx + 2] * kernel[dy + 2];
+                            float d = (pos[o1] - p0).Length() / posSigma;
+                            w *= MathF.Exp(-d * d);
+                            float nd = MathF.Max(0f, Vector3.Dot(n0, nrm[o1]));
+                            w *= MathF.Pow(nd, nrmPower);
+                            float dv = MathF.Max(MathF.Abs(sr[o1] - sr[o0]), MathF.Max(MathF.Abs(sg[o1] - sg[o0]), MathF.Abs(sb[o1] - sb[o0]))) / valSigma;
+                            w *= MathF.Exp(-dv * dv);
+                            if (w <= 1e-6f) continue;
+                            ar += sr[o1] * w; ag += sg[o1] * w; ab += sb[o1] * w; wsum += w;
+                        }
+                    if (wsum > 1e-6f) { r[o0] = ar / wsum; g[o0] = ag / wsum; b[o0] = ab / wsum; }
                 }
         }
     }

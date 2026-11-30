@@ -189,6 +189,22 @@ public sealed class ObjectLightmaps
 
     /// <summary>Inject an already-decoded lightmap (e.g. one freshly baked in-editor) under a template + position, so it
     /// matches + displays exactly like a loaded one. Used by "Bake Object Lightmaps".</summary>
+    /// <summary>
+    /// A freshly baked map under the MESH it belongs to (<c>&lt;mesh&gt;_&lt;x&gt;-&lt;y&gt;-&lt;z&gt;</c>), by the same rule loading it
+    /// from disk uses: a lower LOD never replaces a higher one. Without this a bake handed the viewport only each
+    /// object's primary map, so the children of a Bundle - a split sewer's 31 other pieces, its lamp fittings - fell back
+    /// to the primary's map on their own unwraps and drew in square blocks until the level was reopened.
+    /// </summary>
+    public void AddBakedMesh(string meshFileBase, int x, int y, int z, Texture2D tex)
+    {
+        int lod = LodOf(meshFileBase);
+        var key = (NormTemplate(meshFileBase), x, y, z);
+        if (_lodByKey.TryGetValue(key, out var have) && have <= lod) return;
+        _entries.Add(new Entry(meshFileBase, x, y, z, tex));
+        _byKey[key] = tex;
+        _lodByKey[key] = lod;
+    }
+
     public void AddBaked(string template, int x, int y, int z, Texture2D tex)
     {
         _entries.Add(new Entry(template, x, y, z, tex));
