@@ -104,6 +104,13 @@ public sealed class GlObjects
 
     // Per-instance baked object lightmaps: objIndex -> GL texture (the ObjectLightMaps/*.tga matched to that placement).
     // Sampled via the mesh's 2nd UV channel; bound per-instance in Draw when ShowLightmaps is on.
+    /// <summary>Per placed instance, how an animated object (an animation preset's wrapper) has moved from the pose its
+    /// mesh was built in - or null for one that does not move. Applied in the colour, depth and pick passes alike, so an
+    /// object is drawn, shadowed and clicked where it is.</summary>
+    public Func<int, string, Matrix4x4?>? AnimFor { get; set; }
+    private Matrix4x4 Animated(int objIndex, string tmpl, Matrix4x4 world)
+        => AnimFor?.Invoke(objIndex, tmpl) is { } a ? a * world : world;
+
     private readonly Dictionary<int, uint> _instLightmap = new();
     // (instance, part mesh) -> that child mesh's own lightmap; see MeshLibrary.MaterialPart.LightmapKey.
     private readonly Dictionary<(int Obj, string Key), uint> _partLightmap = new();
@@ -322,9 +329,11 @@ public sealed class GlObjects
     public unsafe void DrawDepth(GL gl, uint depthProg, int uModelLoc, Vector2 focusXZ, float cullRadius)
     {
         float cull2 = cullRadius * cullRadius;
-        foreach (var (tmpl, world, _) in Placements)
+        for (int pi = 0; pi < Placements.Count; pi++)
         {
+            var (tmpl, world0, objIdx) = Placements[pi];
             if (!_templates.TryGetValue(tmpl, out var t)) continue;
+            var world = Animated(objIdx, tmpl, world0);
             var tr = world.Translation;
             float dx = tr.X - focusXZ.X, dz = tr.Z - focusXZ.Y;
             if (dx * dx + dz * dz > cull2) continue;
@@ -353,7 +362,7 @@ public sealed class GlObjects
         {
             if (!_templates.TryGetValue(tmpl, out var t)) continue;
             if (HiddenIndices is not null && HiddenIndices.Contains(objIndex)) continue;   // hidden = not clickable
-            Matrix4x4 mvpM = world * viewProj;
+            Matrix4x4 mvpM = Animated(objIndex, tmpl, world) * viewProj;
             gl.UniformMatrix4(uMVP, 1, false, (float*)&mvpM);
             // objIndex + 1, so a cleared (zero) pixel reads as "nothing here" rather than as object 0.
             int code = objIndex + 1;
@@ -400,7 +409,8 @@ public sealed class GlObjects
             if (HiddenIndices is not null && HiddenIndices.Contains(objIndex)) continue;   // in a hidden group
             // Upload the matrices straight from their memory (Matrix4x4 is 16 sequential floats in MVP order)
             // — no per-object float[] allocation, which at hundreds of objects was the GC-stutter source.
-            Matrix4x4 mvpM = world * viewProj, modelM = world;
+            var animWorld = Animated(objIndex, tmpl, world);
+            Matrix4x4 mvpM = animWorld * viewProj, modelM = animWorld;
             gl.UniformMatrix4(uMVP, 1, false, (float*)&mvpM);
             gl.UniformMatrix4(uModel, 1, false, (float*)&modelM);
             bool isPrimary = objIndex == primaryIndex;

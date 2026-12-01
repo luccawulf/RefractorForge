@@ -91,6 +91,8 @@ public static class LightmapReadyPlanner
         foreach (var (template, count) in placed)
         {
             cancel.ThrowIfCancellationRequested();
+            // An animated object moves, so it cannot keep a lightmap: not offered here at all.
+            if (ObjectAnimation.IsWrapper(template)) continue;
             string? original = manifest.OriginalOf(template);
             string t = original ?? template;
             var def = ts.Object(t);

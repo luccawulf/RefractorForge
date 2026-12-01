@@ -364,6 +364,7 @@ public static class LightmapReady
 
         foreach (var t in placedTemplates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            if (ObjectAnimation.IsWrapper(t)) { skipped.Add($"{t}: animated - it moves, so it cannot keep a lightmap"); continue; }
             var d = ts.Object(t);
             if (d is null) { skipped.Add($"{t}: no definition found in the level or its mod"); continue; }
             if (d.ConflictingCreates) { skipped.Add($"{t}: defined more than once with different contents"); continue; }

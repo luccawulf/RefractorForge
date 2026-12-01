@@ -85,6 +85,11 @@ public sealed class ObjectTemplateIndex
         /// <summary>Every line that applies to this template: its create block and any later
         /// <c>ObjectTemplate.active</c> block, in file order, the switching lines themselves included.</summary>
         public List<string> Lines { get; } = new();
+        /// <summary>The script each of <see cref="Lines"/> came from (an archive path, as the mesh library names its
+        /// entries): a path a line gives - a loadSoundScript - is read from beside THAT script.</summary>
+        public List<string> LineSources { get; } = new();
+        public string SourceOf(int line) => line >= 0 && line < LineSources.Count ? LineSources[line] : "";
+        internal void Put(string line, string source) { Lines.Add(line); LineSources.Add(source); }
     }
 
     private readonly Dictionary<string, Template> _byName = new(StringComparer.OrdinalIgnoreCase);
@@ -94,13 +99,13 @@ public sealed class ObjectTemplateIndex
     public static ObjectTemplateIndex Build(IEnumerable<(string Source, string Text)> scripts)
     {
         var idx = new ObjectTemplateIndex();
-        foreach (var (_, text) in scripts) idx.Add(text);
+        foreach (var (source, text) in scripts) idx.Add(text, source);
         return idx;
     }
 
     /// <summary>Read one script. A name already known is not redefined; an <c>active</c> block for it still adds
     /// its lines (the engine applies those to the one template there is).</summary>
-    public void Add(string text)
+    public void Add(string text, string source = "")
     {
         Template? cur = null;
         bool curIsNew = false;
@@ -110,7 +115,7 @@ public sealed class ObjectTemplateIndex
             var t = raw.Trim();
             if (inBlockComment) { if (t.StartsWith("endrem", StringComparison.OrdinalIgnoreCase)) inBlockComment = false; continue; }
             if (t.StartsWith("beginrem", StringComparison.OrdinalIgnoreCase)) { inBlockComment = true; continue; }
-            if (t.Length == 0 || t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) { if (cur is not null && curIsNew) cur.Lines.Add(raw.TrimEnd()); continue; }
+            if (t.Length == 0 || t.StartsWith("rem", StringComparison.OrdinalIgnoreCase)) { if (cur is not null && curIsNew) cur.Put(raw.TrimEnd(), source); continue; }
             var p = t.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             var k = p[0].ToLowerInvariant();
 
@@ -120,7 +125,7 @@ public sealed class ObjectTemplateIndex
                 cur = new Template { Name = p[2], Type = p[1] };
                 _byName[p[2]] = cur;
                 curIsNew = true;
-                cur.Lines.Add(t);
+                cur.Put(t, source);
                 continue;
             }
             if ((k == "objecttemplate.active" && p.Length >= 2) || (k == "objecttemplate.activesafe" && p.Length >= 3))
@@ -128,7 +133,7 @@ public sealed class ObjectTemplateIndex
                 var name = k == "objecttemplate.active" ? p[1] : p[2];
                 cur = _byName.TryGetValue(name, out var a) ? a : null;
                 curIsNew = cur is not null;
-                cur?.Lines.Add(t);
+                cur?.Put(t, source);
                 continue;
             }
             // Anything that makes another kind of thing active (a geometry, an AI template, networkable info...) or
@@ -141,7 +146,7 @@ public sealed class ObjectTemplateIndex
                 continue;
             }
             if (cur is null || !curIsNew) continue;
-            cur.Lines.Add(t);
+            cur.Put(t, source);
             switch (k)
             {
                 case "objecttemplate.addtemplate" when p.Length >= 2: cur.Children.Add(p[1]); break;
@@ -214,8 +219,10 @@ public static class VehicleSpawnTeams
 }
 
 /// <summary>Text blocks a gameplay save appends to a mode's file - once: the block's first line is its marker, and a
-/// file that already holds the marker is left alone.</summary>
-public sealed record GameplayAddition(string FileLeaf, string Marker, string Text);
+/// file that already holds the marker is left alone. <paramref name="Prepend"/> puts the block at the TOP of the file
+/// instead: a vehicle a spawner in that file names (a flyby copy) is then defined before the spawner names it, as every
+/// retail level has it.</summary>
+public sealed record GameplayAddition(string FileLeaf, string Marker, string Text, bool Prepend = false);
 
 /// <summary>
 /// A copy of a vehicle for one team, for a level: the vehicle's root template and every template on the way to its
@@ -319,13 +326,16 @@ public static class TeamVehicleCopy
     {
         var sb = new StringBuilder(text ?? "");
         var nl = ConLines.NewLine;
+        var top = new StringBuilder();
         foreach (var a in additions)
         {
             if (!a.FileLeaf.Equals(fileLeaf, StringComparison.OrdinalIgnoreCase)) continue;
-            if (sb.ToString().Contains(a.Marker, StringComparison.OrdinalIgnoreCase)) continue;
+            if (sb.ToString().Contains(a.Marker, StringComparison.OrdinalIgnoreCase)
+                || top.ToString().Contains(a.Marker, StringComparison.OrdinalIgnoreCase)) continue;
+            if (a.Prepend) { top.Append(a.Marker).Append(nl).Append(a.Text); if (!a.Text.EndsWith("\n")) top.Append(nl); top.Append(nl); continue; }
             if (sb.Length > 0 && !sb.ToString().EndsWith("\n")) sb.Append(nl);
             sb.Append(nl).Append(a.Marker).Append(nl).Append(a.Text);
         }
-        return sb.ToString();
+        return top.Length > 0 ? top.Append(sb).ToString() : sb.ToString();
     }
 }

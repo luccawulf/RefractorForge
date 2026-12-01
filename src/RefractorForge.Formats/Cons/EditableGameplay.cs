@@ -137,5 +137,16 @@ public sealed class EditableGameplay
     public List<GameplayAddition> Additions { get; } = new();
 
     public GameplayObjects ToImmutable() => new(ControlPoints.ToList(), VehicleSpawns.ToList(), SoldierSpawns.ToList())
-    { Additions = Additions.ToList() };
+    { Additions = Additions.Where(Wanted).ToList() };
+
+    /// <summary>A flyby copy is written only while a spawner still spawns it: tuning a flyby makes a new copy each
+    /// time, and the ones left behind are not worth carrying into the level.</summary>
+    private bool Wanted(GameplayAddition a)
+    {
+        string tag = Flyby.MarkerFor("");
+        if (!a.Marker.StartsWith(tag, System.StringComparison.OrdinalIgnoreCase)) return true;
+        string copy = a.Marker[tag.Length..].Trim();
+        bool Is(string s) => s.Equals(copy, System.StringComparison.OrdinalIgnoreCase);
+        return VehicleSpawns.Any(v => Is(v.Vehicle) || Is(v.Vehicle1) || Is(v.Vehicle2));
+    }
 }

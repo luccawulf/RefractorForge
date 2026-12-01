@@ -748,6 +748,34 @@ bool placingNote = false;
 // Level-local files created in-session (decal objects) that a save must carry: written straight into the
 // folder on a folder save, upserted into the .rfa on an archive save.
 List<(string RelPath, byte[] Bytes)> pendingLevelFiles = new();
+// Animation presets (Inspector > Animation): what the panel is set to, the template it last read them from, and every
+// animation wrapper the open level defines (read from its manifest lines, per level).
+var animUi = new RefractorForge.Formats.Con.AnimSettings(RefractorForge.Formats.Con.AnimPreset.Bounce);
+string animUiFor = "";
+Dictionary<string, (string Child, RefractorForge.Formats.Con.AnimSettings Settings)>? animWrappers = null;
+string? animWrappersFor = null;
+// Flybys (Place > Flyby, Inspector > Flyby): what the panel is set to and the spawner it last read that from, the
+// vehicle a new flyby takes, the edited mode's flyby copies (read from its manifest lines), and the vehicles that can
+// fly one (per template index).
+var flybyUi = new RefractorForge.Formats.Con.FlybySettings();
+string flybyUiFor = "";
+string flybyVehicleUi = "";
+Dictionary<string, (string Vehicle, RefractorForge.Formats.Con.FlybySettings Settings)>? flybyManifest = null;
+string? flybyManifestFor = null;
+List<(string Vehicle, RefractorForge.Formats.Con.FlybyKind Kind)>? flyableVehicles = null;
+object? flyableFor = null;
+bool gpPlaceFlyby = false;
+int flybyRouteMode = 0;             // 1: the next ground click aims the selected flyby at it; 2: bends its path through it
+bool placeOrbit = false;            // Place > Circling aircraft: the next ground click is the middle of its circle
+float? flybyPreviewTime = null;     // test: --flyby-time <s> holds the flyby preview at that second
+string orbitVehicleUi = "";         // Inspector > Animation > Orbit: what circles ("" = the object itself)
+// Flyby preview: when each flyby's preview pass started (Preview restarts one; the rest run from the clock's zero, as
+// at round start), and the flyby the camera follows (Follow with camera), if any.
+var flybyPreviewStart = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+string? flybyFollow = null;
+string flybyOpenFor = "";
+float flybyClimbBuf = 0f;
+int flybyMinBuf = 50, flybyMaxBuf = 60, flybyTtlBuf = 45;
 // The level's StandardMesh/*.rs paths, found once. The inspector asks every frame whether the selected object has
 // a shader it could brighten, and re-walking the archives for that would be absurd.
 List<string>? shaderFilesCache = null;
@@ -2328,6 +2356,80 @@ window.Render += dt =>
                 multi.Clear();
                 if (stq + 2 < args.Length && float.TryParse(args[stq + 2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float bl)) brightenLevel = bl;
             }
+            // test: --animate <spin|bounce|wobble> gives the --select-template object that preset (unsaved) and logs the motion.
+            if (Array.IndexOf(args, "--animate") is int ani and >= 0 && ani + 1 < args.Length && so is not null && selected >= 0
+                && Enum.TryParse<RefractorForge.Formats.Con.AnimPreset>(args[ani + 1], true, out var preset0))
+            {
+                multi.Clear(); multi.Add(selected);
+                ApplyAnimation(new RefractorForge.Formats.Con.AnimSettings(preset0));
+                var tNow = so.Objects[selected].Template;
+                if (meshLib is not null && meshLib.TryGetAnimationChain(tNow, out var chk))
+                    Console.WriteLine($"--animate: {tNow} -> {chk.Leaf}, {chk.Stages.Length} spinning bundle(s); object at rest {chk.At(0f).Translation}, " +
+                                      $"1 s later {chk.At(1f).Translation}; drawn: {(meshLib.TryGetRenderMesh(tNow, out var rm) && rm is not null ? rm.Positions.Length + " vertices" : "NO MESH")}");
+                else Console.WriteLine($"--animate: {tNow} is not an animation chain");
+            }
+            // test: --select-spawn <name> selects a vehicle spawner (the Inspector shows its Flyby panel); --make-flyby
+            // <vehicle> then turns it into a flyby of that vehicle (unsaved). Every flyby spawner the level has is logged
+            // with whether its copy draws - a saved level's copies come back from its own ObjectSpawnTemplates.con.
+            if (gameplayEdit.VehicleSpawns.Any(IsFlybySpawn) && meshLib is not null)
+                foreach (var fv in gameplayEdit.VehicleSpawns.Where(IsFlybySpawn))
+                {
+                    var c = SpawnVehicleName(fv);
+                    Console.WriteLine($"Flyby {fv.Name}: {c} ({(FlybyCopies().TryGetValue(c, out var fm) ? fm.Vehicle + ", " + fm.Settings.Key : "no manifest line")}), "
+                                      + $"drawn: {(meshLib.TryGetRenderMesh(c, out var fmesh) && fmesh is not null ? fmesh.Positions.Length + " vertices" : "NO MESH")}");
+                }
+            if (Array.IndexOf(args, "--select-spawn") is int ssp and >= 0 && ssp + 1 < args.Length)
+            {
+                int vi = gameplayEdit.VehicleSpawns.FindIndex(v => v.Name.Equals(args[ssp + 1], StringComparison.OrdinalIgnoreCase));
+                if (vi >= 0) { gpKind = GpKind.Vehicle; gpIndex = vi; selected = -1; multi.Clear(); }
+                // test: --flyby-follow launches that flyby's preview now and rides behind it.
+                if (vi >= 0 && args.Contains("--flyby-follow")) { flybyFollow = gameplayEdit.VehicleSpawns[vi].Name; flybyPreviewStart[flybyFollow] = appClock; showAnimations = true; }
+                Console.WriteLine($"--select-spawn: {args[ssp + 1]} -> {(vi >= 0 ? "index " + vi : "not found")}");
+                if (vi >= 0 && Array.IndexOf(args, "--make-flyby") is int mf and >= 0 && mf + 1 < args.Length)
+                {
+                    // [settings]: "thrust=2,lift=0.25" - otherwise the vehicle's preset, as the panel's vehicle list gives it.
+                    var kind0 = FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(args[mf + 1], StringComparison.OrdinalIgnoreCase)).Kind;
+                    var before = FlybyPath(gameplayEdit.VehicleSpawns[vi]);
+                    var set0 = mf + 2 < args.Length && args[mf + 2].Contains('=')
+                        ? RefractorForge.Formats.Con.FlybySettings.Parse(args[mf + 2].Replace(',', ' '))
+                        : RefractorForge.Formats.Con.FlybyPresets.For(args[mf + 1], kind0).Settings;
+                    SetFlyby(vi, args[mf + 1], set0);
+                    var nv = gameplayEdit.VehicleSpawns[vi];
+                    var after = FlybyPath(nv);
+                    float Reach10(List<(float T, float X, float Y, float Z)>? p) => p?.FirstOrDefault(q => q.T >= 10f) is { } q10 && q10.T > 0
+                        ? MathF.Sqrt((q10.X - nv.Position.X) * (q10.X - nv.Position.X) + (q10.Z - nv.Position.Z) * (q10.Z - nv.Position.Z)) : -1f;
+                    Console.WriteLine($"--make-flyby: path reach at 10 s {Reach10(before):0} m before, {Reach10(after):0} m after ({set0.Key})");
+                    Console.WriteLine($"--make-flyby: {nv.Name} spawns {SpawnVehicleName(nv)} every {nv.MinSpawnDelay}-{nv.MaxSpawnDelay} s, gone after {nv.TimeToLive} s; "
+                                      + $"drawn: {(meshLib is not null && meshLib.TryGetRenderMesh(SpawnVehicleName(nv), out var nm) && nm is not null ? nm.Positions.Length + " vertices" : "NO MESH")}; "
+                                      + $"{FlyableVehicles().Count} flyable vehicles; save additions {gameplayEdit.ToImmutable().Additions.Count}");
+                }
+                // test: --flyby-route aim|bend x z acts as a route click on the selected flyby.
+                if (vi >= 0 && Array.IndexOf(args, "--flyby-route") is int fr and >= 0 && fr + 3 < args.Length)
+                {
+                    var icr = System.Globalization.CultureInfo.InvariantCulture;
+                    FlybyRouteClick(args[fr + 1] == "aim" ? 1 : 2, float.Parse(args[fr + 2], icr), float.Parse(args[fr + 3], icr));
+                    var rv = gameplayEdit.VehicleSpawns[vi];
+                    var rp = FlybyPath(rv);
+                    Console.WriteLine($"--flyby-route: {rv.Name} yaw {rv.Rotation.X:0.#}, spawns {SpawnVehicleName(rv)}; path ends at "
+                                      + (rp is { Count: > 0 } ? $"{rp[^1].X:0}/{rp[^1].Y:0}/{rp[^1].Z:0} after {rp[^1].T:0} s" : "none"));
+                }
+            }
+            // test: --flyby-time <s> holds every flyby preview at that many seconds after its spawn.
+            if (Array.IndexOf(args, "--flyby-time") is int ft and >= 0 && ft + 1 < args.Length
+                && float.TryParse(args[ft + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ftv))
+                flybyPreviewTime = ftv;
+            // test: --place-orbit x z [radius] places a circling aircraft there (unsaved) and logs its chain.
+            if (Array.IndexOf(args, "--place-orbit") is int po and >= 0 && po + 2 < args.Length && heightmap is not null)
+            {
+                var ico = System.Globalization.CultureInfo.InvariantCulture;
+                float ox = float.Parse(args[po + 1], ico), oz = float.Parse(args[po + 2], ico);
+                float orad = po + 3 < args.Length && float.TryParse(args[po + 3], System.Globalization.NumberStyles.Float, ico, out var rr) ? rr : 800f;
+                PlaceOrbit(new Vec3(ox, FlybyGround(ox, oz), oz), orad);
+                if (selected >= 0 && so is not null && meshLib is not null && meshLib.TryGetAnimationChain(so.Objects[selected].Template, out var och))
+                    Console.WriteLine($"--place-orbit: {so.Objects[selected].Template} carries {och.Leaf}, {och.Stages.Length} stage(s); at rest {och.At(0f).Translation}, "
+                                      + $"15 s later {och.At(15f).Translation}; drawn: {(meshLib.TryGetRenderMesh(och.Leaf, out var olm) && olm is not null ? olm.Positions.Length + " vertices" : "NO MESH")}");
+                else Console.WriteLine("--place-orbit: no animation chain");
+            }
             // test: --bake-rl [tier] runs the whole traced bake (ground, then objects), unsaved.
             if (Array.IndexOf(args, "--bake-rl") is int bf and >= 0)
             {
@@ -2401,6 +2503,10 @@ void ShutDown()
     Environment.Exit(0);
 }
 
+// An animation preset's wrapper whose object has a mesh: it is drawn (moving), so it needs no "mesh not found" marker.
+bool IsDrawnAnimation(string template)
+    => meshLib is not null && meshLib.TryGetAnimationChain(template, out _) && meshLib.TryGetRenderMesh(template, out var am) && am is not null;
+
 void SyncMarkers()
 {
     markers = so!.Objects.Select(o => new Vector3(o.Position.X, o.Position.Y, o.Position.Z)).ToArray();
@@ -2412,7 +2518,7 @@ void SyncMarkers()
         // DrawSounds already marks it with a music note and its two radius rings. An amber "mesh not found"
         // diamond on top of that says the wrong thing twice - nothing is missing, and the note is the marker.
         : so.Objects.Where(o => !meshLib.TryGet(o.Template, out _) && !meshLib.TryGetAssembledMesh(o.Template, out _)
-                                && !sounds.IsSound(o.Template))
+                                && !sounds.IsSound(o.Template) && !IsDrawnAnimation(o.Template))
                     .Select(o => new Vector3(o.Position.X, o.Position.Y, o.Position.Z)).ToArray();
 }
 
@@ -2963,6 +3069,14 @@ void OnLoad()
             }
             if (btn != MouseButton.Left) return;
 
+            // Flyby route: the next click on the ground aims the selected flyby at it, or bends its path through it.
+            if (flybyRouteMode != 0 && terrainPick is not null && terrainPick.Raycast(ray, out var routeHit))
+            {
+                FlybyRouteClick(flybyRouteMode, routeHit.X, routeHit.Z);
+                flybyRouteMode = 0;
+                return;
+            }
+
             // Placing a note: the next click on the ground drops it there.
             if (placingNote && terrainPick is not null && terrainPick.Raycast(ray, out var noteHit))
             {
@@ -3062,17 +3176,26 @@ void OnLoad()
                 return;
             }
 
+            // Place tool, circling aircraft armed: the click is the middle of its circle.
+            if (toolNames[tool] == "Place" && placeOrbit && terrainPick is not null && terrainPick.Raycast(ray, out var orbitHit))
+            {
+                PlaceOrbit(SnapXZ(new Vec3(orbitHit.X, orbitHit.Y, orbitHit.Z)));
+                return;
+            }
+
             // Place tool (gameplay armed): drop a new control point / vehicle / soldier spawn on the terrain.
             if (toolNames[tool] == "Place" && gpPlaceKind is GpKind pk && terrainPick is not null
                 && hist is not null && terrainPick.Raycast(ray, out var ghit))
             {
                 var gpos = SnapXZ(new Vec3(ghit.X, ghit.Y, ghit.Z));
-                object item = pk switch
+                object? item = pk switch
                 {
                     GpKind.ControlPoint => EditableGameplay.NewControlPoint(gpos),
+                    GpKind.Vehicle when gpPlaceFlyby => NewFlybySpawn(gpos),   // 40 m up, Ia Drang Lake's timing
                     GpKind.Vehicle => EditableGameplay.NewVehicleSpawn(gpos),
                     _ => EditableGameplay.NewSoldierSpawn(gpos),
                 };
+                if (item is null) return;
                 var addCmd = new GameplayAddCommand(gameplayEdit, pk, item, null);
                 hist.Do(addCmd);
                 gpKind = pk; gpIndex = addCmd.Index; selected = -1; multi.Clear();
@@ -3457,7 +3580,7 @@ void OnLoad()
     if (meshLib is not null && so is not null)
     {
         var unresolved = so.Objects
-            .Where(o => !meshLib.TryGet(o.Template, out _) && !meshLib.TryGetAssembledMesh(o.Template, out _))
+            .Where(o => !meshLib.TryGet(o.Template, out _) && !meshLib.TryGetAssembledMesh(o.Template, out _) && !IsDrawnAnimation(o.Template))
             .GroupBy(o => o.Template, StringComparer.OrdinalIgnoreCase)
             .Select(g => (Template: g.Key, Count: g.Count(), HasSm: meshLib.HasMeshEntry(g.Key)))
             .OrderByDescending(x => x.Count).ToList();
@@ -4696,6 +4819,387 @@ void MakeTeamVehicleCopy(int spawnIndex, int team)
     Toast(string.Format(Loc.T("{0} made: {1}'s spawns now belong to {2}. Save writes it into every game mode."), r.CopyName, vehicle, teams[team]));
 }
 
+// ---- Flybys -------------------------------------------------------------------------------------------------------
+//
+// A flyby is a vehicle spawner whose vehicle flies itself past and is taken away again - Ia Drang Lake's MiG21. The
+// spawner spawns a level-local copy of the vehicle with its controls held (Flyby); the copy goes into every mode's
+// ObjectSpawnTemplates.con on save, ahead of the spawners, behind a marker and a manifest line the editor reads back.
+
+List<(string Vehicle, RefractorForge.Formats.Con.FlybyKind Kind)> FlyableVehicles()
+{
+    var idx = TemplatesIndex();
+    if (flyableVehicles is not null && ReferenceEquals(flyableFor, idx)) return flyableVehicles;
+    flyableVehicles = RefractorForge.Formats.Con.Flyby.FlyableVehicles(idx);
+    flyableFor = idx;
+    return flyableVehicles;
+}
+
+// The edited mode's flyby copies: what its ObjectSpawnTemplates.con declares, and what this session added.
+Dictionary<string, (string Vehicle, RefractorForge.Formats.Con.FlybySettings Settings)> FlybyCopies()
+{
+    string mode = EditedGameMode();
+    string key = (levelDir ?? "") + "|" + mode + "|" + gameplayEdit.Additions.Count;
+    if (flybyManifest is not null && flybyManifestFor == key) return flybyManifest;
+    var map = RefractorForge.Formats.Con.Flyby.ReadManifest(
+        PendingText(mode + "/ObjectSpawnTemplates.con") ?? ReadLevelText(mode + "/ObjectSpawnTemplates.con"));
+    foreach (var a in gameplayEdit.Additions)
+        foreach (var kv in RefractorForge.Formats.Con.Flyby.ReadManifest(a.Text)) map[kv.Key] = kv.Value;
+    flybyManifest = map; flybyManifestFor = key;
+    return map;
+}
+
+bool IsFlybySpawn(VehicleSpawnDef v) => RefractorForge.Formats.Con.Flyby.IsFlyby(SpawnVehicleName(v));
+
+// The copy of a vehicle flying with these settings - built, queued for the save and shown at once; null when the
+// vehicle is not a plane or a helicopter.
+string? FlybyCopy(string vehicle, RefractorForge.Formats.Con.FlybySettings s)
+{
+    if (meshLib is null) return null;
+    var idx = TemplatesIndex();
+    var r = RefractorForge.Formats.Con.Flyby.Build(idx, vehicle, s, gameIsBf1942);
+    if (r is null) { Toast(string.Format(Loc.T("{0} is not a plane or a helicopter."), vehicle)); return null; }
+    if (!gameplayEdit.Additions.Any(a => a.Marker == r.Marker)) gameplayEdit.Additions.Add(r.Addition);
+    if (idx.Get(r.CopyName) is null) idx.Add(r.Text);
+    meshLib.AddScripts("rf-flyby:" + r.CopyName, r.Text);   // the editor draws the copy at once
+    flybyManifest = null;
+    foreach (var n in r.Notes) Console.WriteLine("Flyby: " + n);
+    return r.CopyName;
+}
+
+// A spawner name no other spawner in this mode has: spawners that share a name share one template, so a flyby needs
+// its own (every newly placed spawner is called "Spawner").
+string UniqueFlybyName()
+{
+    for (int n = 1; ; n++)
+    {
+        string name = "flyby_" + n;
+        if (!gameplayEdit.VehicleSpawns.Any(v => v.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) return name;
+    }
+}
+
+// The vehicle a new flyby takes: the one last chosen, else the MiG21 (BfVietnam) / Spitfire (BF1942), else the first.
+string? DefaultFlybyVehicle()
+{
+    var fl = FlyableVehicles();
+    if (fl.Count == 0) return null;
+    foreach (var want in new[] { flybyVehicleUi, gameIsBf1942 ? "Spitfire" : "MiG21" })
+        if (want.Length > 0 && fl.Any(f => f.Vehicle.Equals(want, StringComparison.OrdinalIgnoreCase)))
+            return fl.First(f => f.Vehicle.Equals(want, StringComparison.OrdinalIgnoreCase)).Vehicle;
+    return fl[0].Vehicle;
+}
+
+// A flyby spawner for Place > Flyby: 60 m above the click, nose along the camera's heading, the vehicle's measured
+// preset (FlybyPresets) and Ia Drang Lake's timing.
+VehicleSpawnDef? NewFlybySpawn(Vec3 ground)
+{
+    if (DefaultFlybyVehicle() is not { } veh) { Toast(Loc.T("No plane or helicopter found in the loaded archives.")); return null; }
+    var kind = FlyableVehicles().First(f => f.Vehicle == veh).Kind;
+    var preset = RefractorForge.Formats.Con.FlybyPresets.For(veh, kind);
+    if (FlybyCopy(veh, preset.Settings) is not { } copy) return null;
+    float yaw = cam.Yaw * 180f / MathF.PI;
+    yaw = MathF.Round(((yaw % 360f) + 360f) % 360f);
+    // 60 m up: every plane sinks a little while it gets up to speed (it spawns at rest).
+    var v = new VehicleSpawnDef(UniqueFlybyName(), new Vec3(ground.X, ground.Y + 60f, ground.Z), new Vec3(yaw, preset.StartPitch, 0f), copy, 0, Team: 1);
+    return RefractorForge.Formats.Con.Flyby.AsFlyby(v, copy);
+}
+
+// Make vehicle spawn i a flyby of a vehicle with these settings (one undo step). A spawner that was not a flyby yet
+// takes Ia Drang Lake's timing and a name of its own.
+void SetFlyby(int i, string vehicle, RefractorForge.Formats.Con.FlybySettings s, bool quiet = false)
+{
+    if (hist is null || i < 0 || i >= gameplayEdit.VehicleSpawns.Count) return;
+    if (FlybyCopy(vehicle, s) is not { } copy) return;
+    var v = gameplayEdit.VehicleSpawns[i];
+    var nu = IsFlybySpawn(v) ? v with { Vehicle = copy, Vehicle1 = copy, Vehicle2 = copy }
+                             : RefractorForge.Formats.Con.Flyby.AsFlyby(v, copy) with { Name = UniqueFlybyName() };
+    var kindS = FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(vehicle, StringComparison.OrdinalIgnoreCase)).Kind;
+    if (RefractorForge.Formats.Con.Flyby.SpawnPitch(kindS, s) is float hp) nu = nu with { Rotation = new Vec3(nu.Rotation.X, hp, nu.Rotation.Z) };
+    else if (!IsFlybySpawn(v) || !SpawnVehicleName(v).Contains(vehicle, StringComparison.OrdinalIgnoreCase))
+        nu = nu with { Rotation = new Vec3(nu.Rotation.X, RefractorForge.Formats.Con.FlybyPresets.For(vehicle, kindS).StartPitch, nu.Rotation.Z) };
+    hist.Do(new GameplaySetItemCommand(gameplayEdit, GpKind.Vehicle, i, nu, null));
+    flybyUiFor = "";
+    if (!quiet) Toast(string.Format(Loc.T("{0} is now a flyby: {1}. Save writes it into the level."), nu.Name, vehicle));
+}
+
+// Back to an ordinary spawner of the vehicle the flyby was made from, with the usual timing.
+void RemoveFlyby(int i)
+{
+    if (hist is null || i < 0 || i >= gameplayEdit.VehicleSpawns.Count) return;
+    var v = gameplayEdit.VehicleSpawns[i];
+    var copy = SpawnVehicleName(v);
+    string veh = FlybyCopies().TryGetValue(copy, out var m) ? m.Vehicle : copy;
+    var nu = new VehicleSpawnDef(v.Name, v.Position, v.Rotation, veh, v.OsId, veh, veh, v.Team);
+    hist.Do(new GameplaySetItemCommand(gameplayEdit, GpKind.Vehicle, i, nu, null));
+    flybyUiFor = "";
+}
+
+// The flight a flyby spawner's vehicle takes, from its measured preset: (time, position) every half second until the
+// game takes it away (TimeToLive, plus the second or so it takes to leave the spawn). Null when it is not a flyby.
+List<(float T, float X, float Y, float Z)>? FlybyPath(VehicleSpawnDef v)
+{
+    if (!IsFlybySpawn(v) || !FlybyCopies().TryGetValue(SpawnVehicleName(v), out var m)) return null;
+    var kind = FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(m.Vehicle, StringComparison.OrdinalIgnoreCase)).Kind;
+    var model = RefractorForge.Formats.Con.FlybyPresets.ModelFor(m.Vehicle, kind, m.Settings, out _);
+    float turn = kind == RefractorForge.Formats.Con.FlybyKind.Plane ? m.Settings.Turn : 0f;
+    return RefractorForge.Formats.Con.FlybyPresets.Predict(model, turn, v.Position.X, v.Position.Y, v.Position.Z, v.Rotation.X,
+                                                           Math.Clamp(v.TimeToLive + 2f, 5f, 120f));
+}
+
+// The ground (or the water surface) under a world position, for the flyby path check.
+float FlybyGround(float x, float z)
+{
+    if (heightmap is null) return float.MinValue;
+    float sp = cfg.HorizontalSpacing; if (sp <= 0f) sp = 1f;
+    float gx = Math.Clamp(x / sp, 0f, heightmap.Width - 1.0001f), gz = Math.Clamp(z / sp, 0f, heightmap.Height - 1.0001f);
+    int x0 = (int)gx, z0 = (int)gz; int x1 = Math.Min(x0 + 1, heightmap.Width - 1), z1 = Math.Min(z0 + 1, heightmap.Height - 1);
+    float fx = gx - x0, fz = gz - z0;
+    float h = (cfg.HeightToMeters(heightmap[x0, z0]) * (1 - fx) + cfg.HeightToMeters(heightmap[x1, z0]) * fx) * (1 - fz)
+            + (cfg.HeightToMeters(heightmap[x0, z1]) * (1 - fx) + cfg.HeightToMeters(heightmap[x1, z1]) * fx) * fz;
+    return Math.Max(h, cfg.WaterLevel);
+}
+
+// When a flyby's predicted path meets the ground (within 3 m), in seconds; null when it clears it while over the map.
+float? FlybyGroundHit(List<(float T, float X, float Y, float Z)> path)
+{
+    float ws = cfg.WorldSize;
+    foreach (var p in path)
+    {
+        if (p.X < 0 || p.Z < 0 || p.X > ws || p.Z > ws) return null;   // it has left the map
+        if (p.T > 0.5f && p.Y < FlybyGround(p.X, p.Z) + 3f) return p.T;
+    }
+    return null;
+}
+
+// Where a flyby's aircraft is now in the viewport preview, or null while there is none: it flies its predicted path
+// from the spawn until the game takes it away - or until the path meets the ground, where it would crash - then is
+// gone for its spawn delay (the middle of Every min/max), and comes again. Every flyby starts at the clock's zero, as
+// they all do at round start. It points along its path; a plane banks into its turn and a helicopter keeps its tilt.
+Matrix4x4? FlybyPreviewWorld(VehicleSpawnDef v)
+{
+    if (FlybyPath(v) is not { Count: > 2 } path) return null;
+    if (!FlybyCopies().TryGetValue(SpawnVehicleName(v), out var m)) return null;
+    bool heli = FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(m.Vehicle, StringComparison.OrdinalIgnoreCase)).Kind
+                == RefractorForge.Formats.Con.FlybyKind.Helicopter;
+    float fly = path[^1].T;
+    if (FlybyGroundHit(path) is float hit) fly = Math.Min(fly, hit);
+    float wait = Math.Max(1f, (v.MinSpawnDelay + v.MaxSpawnDelay) * 0.5f);
+    double start = flybyPreviewStart.TryGetValue(v.Name, out var s0) ? s0 : 0.0;
+    float t = flybyPreviewTime ?? (float)(Math.Max(0.0, appClock - start) % (fly + wait));
+    if (t > fly) return null;
+    int k = 1;
+    while (k < path.Count - 1 && path[k].T < t) k++;
+    var a = path[k - 1]; var b = path[k];
+    float f = b.T > a.T ? Math.Clamp((t - a.T) / (b.T - a.T), 0f, 1f) : 0f;
+    var pos = new Vector3(a.X + (b.X - a.X) * f, a.Y + (b.Y - a.Y) * f, a.Z + (b.Z - a.Z) * f);
+    var dir = new Vector3(b.X - a.X, b.Y - a.Y, b.Z - a.Z);
+    float flat = MathF.Sqrt(dir.X * dir.X + dir.Z * dir.Z);
+    float deg = MathF.PI / 180f;
+    // Barely moving yet (a helicopter's first seconds): keep the spawner's heading.
+    float yaw = flat > 0.05f ? MathF.Atan2(dir.X, dir.Z) : v.Rotation.X * deg;
+    float pitch, roll = 0f;
+    if (heli) pitch = v.Rotation.Y * deg;
+    else
+    {
+        // Along its path (nose down is a positive pitch), starting from the spawner's own pitch over the first second
+        // and a half; banked into the turn the rudder holds, the bank building with its speed.
+        float along = flat > 0.05f ? Math.Clamp(-MathF.Atan2(dir.Y, flat), -35f * deg, 35f * deg) : v.Rotation.Y * deg;
+        float blend = Math.Clamp(t / 1.5f, 0f, 1f);
+        pitch = v.Rotation.Y * deg * (1f - blend) + along * blend;
+        roll = -m.Settings.Turn * 40f * deg * Math.Clamp(t / 2f, 0f, 1f);
+    }
+    return Matrix4x4.CreateFromYawPitchRoll(yaw, pitch, roll) * Matrix4x4.CreateTranslation(pos);
+}
+
+// Follow with camera: ride behind the followed flyby's preview aircraft - behind and a little above, looking at it -
+// or, between its passes, behind its spawner. Easing after it smooths the half-second steps of its path; a jump back
+// to the spawner (a new pass) is a cut, not a sweep across the map. Letting go: select anything else.
+void FollowFlyby(float dt)
+{
+    if (flybyFollow is null) return;
+    if (gpKind != GpKind.Vehicle || gpIndex < 0 || gpIndex >= gameplayEdit.VehicleSpawns.Count
+        || !gameplayEdit.VehicleSpawns[gpIndex].Name.Equals(flybyFollow, StringComparison.OrdinalIgnoreCase)
+        || !IsFlybySpawn(gameplayEdit.VehicleSpawns[gpIndex]))
+    { flybyFollow = null; return; }
+    var v = gameplayEdit.VehicleSpawns[gpIndex];
+    float deg = MathF.PI / 180f;
+    var w = FlybyPreviewWorld(v)
+            ?? Matrix4x4.CreateFromYawPitchRoll(v.Rotation.X * deg, 0f, 0f) * Matrix4x4.CreateTranslation(v.Position.X, v.Position.Y, v.Position.Z);
+    var pos = w.Translation;
+    var fwd = Vector3.TransformNormal(Vector3.UnitZ, w);
+    float yaw = MathF.Atan2(fwd.X, fwd.Z);
+    bool heli = FlybyCopies().TryGetValue(SpawnVehicleName(v), out var m)
+                && FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(m.Vehicle, StringComparison.OrdinalIgnoreCase)).Kind
+                   == RefractorForge.Formats.Con.FlybyKind.Helicopter;
+    float back = heli ? 32f : 48f;
+    var target = pos - new Vector3(MathF.Sin(yaw), 0f, MathF.Cos(yaw)) * back + new Vector3(0f, back * 0.32f, 0f);
+    if (Vector3.Distance(cam.Position, target) > 400f) cam.Position = target;   // a new pass: cut to it
+    else cam.Position = Vector3.Lerp(cam.Position, target, 1f - MathF.Exp(-dt * 6f));
+    var look = Vector3.Normalize(pos - cam.Position);
+    cam.Yaw = MathF.Atan2(look.X, look.Z);
+    cam.Pitch = MathF.Asin(Math.Clamp(look.Y, -1f, 1f));
+}
+
+// A route click: aim the selected flyby at the point (and fly it straight), or bend a plane's path through it.
+void FlybyRouteClick(int mode, float tx, float tz)
+{
+    if (hist is null || gpKind != GpKind.Vehicle || gpIndex < 0 || gpIndex >= gameplayEdit.VehicleSpawns.Count) return;
+    var v = gameplayEdit.VehicleSpawns[gpIndex];
+    if (!IsFlybySpawn(v) || !FlybyCopies().TryGetValue(SpawnVehicleName(v), out var m)) return;
+    var kind = FlyableVehicles().FirstOrDefault(f => f.Vehicle.Equals(m.Vehicle, StringComparison.OrdinalIgnoreCase)).Kind;
+    if (mode == 1)
+    {
+        float yaw = MathF.Atan2(tx - v.Position.X, tz - v.Position.Z) * 180f / MathF.PI;
+        yaw = MathF.Round((yaw % 360f + 360f) % 360f, 1);
+        if (m.Settings.Turn != 0) SetFlyby(gpIndex, m.Vehicle, m.Settings with { Turn = 0f });
+        v = gameplayEdit.VehicleSpawns[gpIndex];
+        hist.Do(new GameplayRotateCommand(gameplayEdit, GpKind.Vehicle, gpIndex, new Vec3(yaw, v.Rotation.Y, v.Rotation.Z), null));
+        Toast(string.Format(Loc.T("{0} now heads straight for that point ({1:0} deg)."), v.Name, yaw));
+        return;
+    }
+    if (kind != RefractorForge.Formats.Con.FlybyKind.Plane) return;
+    var model = RefractorForge.Formats.Con.FlybyPresets.ModelFor(m.Vehicle, kind, m.Settings, out _);
+    var (turn, miss) = RefractorForge.Formats.Con.FlybyPresets.TurnToward(model, v.Position.X, v.Position.Y, v.Position.Z, v.Rotation.X,
+                                                                         tx, tz, Math.Clamp(v.TimeToLive + 2f, 5f, 120f));
+    SetFlyby(gpIndex, m.Vehicle, m.Settings with { Turn = turn });
+    flybyUi = flybyUi with { Turn = turn };
+    Toast(string.Format(Loc.T("Turn {0:0.00}: its path passes {1:0} m from that point."), turn, miss));
+}
+
+// Inspector > Flyby, under a selected vehicle spawn.
+void FlybyPanel(int i)
+{
+    if (i < 0 || i >= gameplayEdit.VehicleSpawns.Count || meshLib is null) return;
+    var v = gameplayEdit.VehicleSpawns[i];
+    bool isFly = IsFlybySpawn(v);
+    if (!isFly && flybyOpenFor != v.Name)
+    {
+        if (ImGui.Button(Loc.TL("Flyby..."))) flybyOpenFor = v.Name;
+        Theme.Tip(Loc.T("Turn this spawner into a flyby: a plane or helicopter that flies itself past and is taken away again."));
+        return;
+    }
+    var copies = FlybyCopies();
+    Theme.Section(Loc.T("FLYBY"));
+    string key = v.Name + "|" + SpawnVehicleName(v);
+    if (flybyUiFor != key)
+    {
+        flybyUiFor = key;
+        if (isFly && copies.TryGetValue(SpawnVehicleName(v), out var m)) { flybyVehicleUi = m.Vehicle; flybyUi = m.Settings; }
+        else if (!isFly && FlyableVehicles().Any(f => f.Vehicle.Equals(SpawnVehicleName(v), StringComparison.OrdinalIgnoreCase)))
+        {
+            flybyVehicleUi = FlyableVehicles().First(f => f.Vehicle.Equals(SpawnVehicleName(v), StringComparison.OrdinalIgnoreCase)).Vehicle;
+            flybyUi = RefractorForge.Formats.Con.FlybyPresets.For(flybyVehicleUi, FlyableVehicles().First(f => f.Vehicle == flybyVehicleUi).Kind).Settings;
+        }
+    }
+    var fl = FlyableVehicles();
+    if (fl.Count == 0) { ImGui.TextDisabled(Loc.T("No plane or helicopter found in the loaded archives.")); return; }
+    if (!fl.Any(f => f.Vehicle.Equals(flybyVehicleUi, StringComparison.OrdinalIgnoreCase)))
+        flybyVehicleUi = DefaultFlybyVehicle() ?? fl[0].Vehicle;
+    ImGui.PushTextWrapPos(0f);
+    if (!isFly) ImGui.TextDisabled(Loc.T("Not a flyby."));
+    if (isFly && FlybyPath(v) is { } fpath && FlybyGroundHit(fpath) is float hitT)
+        ImGui.TextColored(new Vector4(1f, 0.45f, 0.35f, 1f), string.Format(Loc.T("Its path runs into the ground after about {0:0} s - raise the spawner (a plane sinks while it gets up to speed)."), hitT));
+    int sel = fl.FindIndex(f => f.Vehicle.Equals(flybyVehicleUi, StringComparison.OrdinalIgnoreCase));
+    var labels = fl.Select(f => f.Vehicle + (f.Kind == RefractorForge.Formats.Con.FlybyKind.Helicopter ? Loc.T("  (helicopter)") : Loc.T("  (plane)"))).ToArray();
+    if (Cbo(Loc.TL("Vehicle##flyby"), ref sel, labels, labels.Length) && sel >= 0)
+    {
+        flybyVehicleUi = fl[sel].Vehicle;
+        flybyUi = RefractorForge.Formats.Con.FlybyPresets.For(flybyVehicleUi, fl[sel].Kind).Settings;   // its measured preset
+        // A flyby takes it at once: the model, the line and the preview change with it (one undo step).
+        if (isFly) { SetFlyby(i, flybyVehicleUi, flybyUi, quiet: true); ImGui.PopTextWrapPos(); return; }
+    }
+    var kind = fl.First(f => f.Vehicle == flybyVehicleUi).Kind;
+    var preset = RefractorForge.Formats.Con.FlybyPresets.For(flybyVehicleUi, kind);
+    ImGui.TextDisabled((preset.Flight.Measured ? Loc.T("Measured: ") : Loc.T("Not measured: ")) + Loc.T(preset.Note));
+    RefractorForge.Formats.Con.FlybyPresets.ModelFor(flybyVehicleUi, kind, flybyUi, out bool estimated);
+    if (estimated && preset.Flight.Measured)
+        ImGui.TextDisabled(Loc.T("These settings are not the measured preset: the line and the preview are worked out from it - an estimate."));
+    bool changed = false;   // a slider let go: a flyby takes the new settings at once
+    if (kind == RefractorForge.Formats.Con.FlybyKind.Plane)
+    {
+        float th = flybyUi.Thrust, li = flybyUi.Lift, tu = flybyUi.Turn;
+        if (SldF(Loc.TL("Thrust (x)##flyby"), ref th, 0.05f, 3f, "%.2f")) flybyUi = flybyUi with { Thrust = th };
+        changed |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("1 = Ia Drang Lake's MiG21: the throttle held at full on a rocket engine, scaled by the plane's mass."));
+        if (SldF(Loc.TL("Wing lift##flyby"), ref li, 0f, 1f, "%.3f")) flybyUi = flybyUi with { Lift = li };
+        changed |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("The main wing's lift as a share of its own. Ia Drang Lake cuts the MiG21's from 8 to 1 (0.125)\nso it does not climb away. Less: it sinks; more: it climbs or loops."));
+        if (SldF(Loc.TL("Turn##flyby"), ref tu, -1f, 1f, "%.2f")) flybyUi = flybyUi with { Turn = tu };
+        changed |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("The rudder held over: below zero left, above zero right. 0 flies straight. Measured on the\nMiG21: 0.3 turns about 7 deg a second, 1 about 24 - and the harder it turns, the faster it sinks."));
+    }
+    else
+    {
+        float nd = flybyUi.NoseDown;
+        if (SldF(Loc.TL("Nose down (deg)##flyby"), ref nd, 0f, 35f, "%.0f")) flybyUi = flybyUi with { NoseDown = nd };
+        changed |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("How far it flies tilted forward - this is what moves it along. Measured: 8-10 deg holds its height\nat 20-26 m/s; 15 sinks about 6 m/s, 25 about 14. It sets the spawner's pitch too. A helicopter\ncannot be made to turn: it flies straight."));
+    }
+    if (isFly && changed) { SetFlyby(i, flybyVehicleUi, flybyUi, quiet: true); ImGui.PopTextWrapPos(); return; }
+    if (!isFly)
+    {
+        if (ImGui.Button(Loc.T("Make this a flyby") + "##flybyapply")) SetFlyby(i, flybyVehicleUi, flybyUi);
+        Theme.Tip(Loc.T("A copy of the vehicle with its controls held is added to the level; this spawner spawns it.\nThe stock vehicle is left alone, so the same vehicle elsewhere on the map still flies normally."));
+    }
+    if (isFly)
+    {
+        if (ImGui.Button(Loc.TL("Remove flyby"))) { RemoveFlyby(i); ImGui.PopTextWrapPos(); return; }
+        Theme.Tip(Loc.T("Back to an ordinary spawner of the same vehicle. It stays where it is - move it to the ground."));
+
+        // The route: aim it at a point, or (a plane) bend its path through one. Nothing flies it, so a route is one
+        // straight line or one steady turn - the blue line in the viewport is the measured flight it will take.
+        if (ImGui.Button(Loc.TL("Aim at...##flyby"))) flybyRouteMode = flybyRouteMode == 1 ? 0 : 1;
+        Theme.Tip(Loc.T("Then click the ground: the flyby turns to head straight for that point."));
+        if (kind == RefractorForge.Formats.Con.FlybyKind.Plane)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(Loc.TL("Bend toward...##flyby"))) flybyRouteMode = flybyRouteMode == 2 ? 0 : 2;
+            Theme.Tip(Loc.T("Then click the ground: the rudder is set so its path passes as near that point as a steady\nturn can (the heading stays). Aim first, then bend."));
+        }
+        // Watch it: launch it now, and ride along behind it.
+        if (ImGui.Button(Loc.TL("Preview##flyby"))) { flybyPreviewStart[v.Name] = appClock; showAnimations = true; }
+        Theme.Tip(Loc.T("Launches it now in the viewport, along its line. Nothing is saved."));
+        ImGui.SameLine();
+        bool follow = flybyFollow is not null && flybyFollow.Equals(v.Name, StringComparison.OrdinalIgnoreCase);
+        if (ImGui.Checkbox(Loc.TL("Follow with camera##flyby"), ref follow))
+        {
+            flybyFollow = follow ? v.Name : null;
+            if (follow) { flybyPreviewStart[v.Name] = appClock; showAnimations = true; }
+        }
+        Theme.Tip(Loc.T("The camera rides behind it for the whole flight, and waits at the spawner until it comes again.\nSelect something else to let the camera go."));
+        if (flybyRouteMode != 0)
+            ImGui.TextColored(Theme.Accent, flybyRouteMode == 1 ? Loc.T("Click the ground to aim at...") : Loc.T("Click the ground to bend toward..."));
+
+        // The spawner's own fields, here as well as in Edit Object Spawn: the climb is the spawn's pitch (nose up is a
+        // negative pitch). Buffered, and refreshed only while nothing is being dragged, so a slider does not snap back.
+        bool heliNow = kind == RefractorForge.Formats.Con.FlybyKind.Helicopter;
+        if (!ImGui.IsAnyItemActive())
+        {
+            flybyClimbBuf = v.Rotation.Y == 0 ? 0f : -v.Rotation.Y;
+            flybyMinBuf = v.MinSpawnDelay; flybyMaxBuf = v.MaxSpawnDelay; flybyTtlBuf = v.TimeToLive;
+        }
+        if (!heliNow)
+        {
+            SldF(Loc.TL("Climb (deg)##flyby"), ref flybyClimbBuf, -45f, 45f, "%.1f");
+            if (ImGui.IsItemDeactivatedAfterEdit() && hist is not null)
+                hist.Do(new GameplayRotateCommand(gameplayEdit, GpKind.Vehicle, i,
+                    new Vec3(v.Rotation.X, flybyClimbBuf == 0 ? 0f : -flybyClimbBuf, v.Rotation.Z), null));
+            Theme.Tip(Loc.T("How far the nose starts above the horizon (Ia Drang Lake: 17). The spawner's pitch."));
+        }
+        bool done = false;
+        SldI(Loc.TL("Every (min s)##flyby"), ref flybyMinBuf, 5, 600); done |= ImGui.IsItemDeactivatedAfterEdit();
+        SldI(Loc.TL("Every (max s)##flyby"), ref flybyMaxBuf, 5, 600); done |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("Seconds from one flyby being taken away to the next one appearing, picked between the two."));
+        SldI(Loc.TL("Gone after (s)##flyby"), ref flybyTtlBuf, 5, 600); done |= ImGui.IsItemDeactivatedAfterEdit();
+        Theme.Tip(Loc.T("Seconds after it leaves the spawn before the game takes it away (TimeToLive)."));
+        if (done && hist is not null)
+            hist.Do(new GameplaySetItemCommand(gameplayEdit, GpKind.Vehicle, i,
+                v with { MinSpawnDelay = Math.Min(flybyMinBuf, flybyMaxBuf), MaxSpawnDelay = Math.Max(flybyMinBuf, flybyMaxBuf), TimeToLive = flybyTtlBuf }, null));
+    }
+    ImGui.TextDisabled(Loc.T("While Layers > Animate objects is on, the viewport flies it along its line: from the spawn until\nthe game takes it away (or it would hit the ground), then again after its spawn delay. Nothing is saved."));
+    ImGui.TextDisabled(Loc.T("Nothing flies it: it flies straight, or (a plane) in one steady turn - the blue line is its measured\nflight. It must spawn in bounds, and a plane sinks 20-60 m while it gets up to speed, so keep it 60 m up."));
+    ImGui.PopTextWrapPos();
+}
+
 // Shown under a selected vehicle spawn.
 void SpawnTeamAdvice(int spawnIndex)
 {
@@ -4824,6 +5328,7 @@ void DrawGameplay()
                 if (!GpVisible(GpKind.Vehicle, gameplayEdit.VehicleSpawns.IndexOf(v))) continue;   // game-type filter
                 var vp = new Vector3(v.Position.X, v.Position.Y, v.Position.Z);
                 if (FogCulled(vp)) continue;                                  // its marker is culled too, so drop the line
+                if (v.OsId == 0 && IsFlybySpawn(v)) continue;                 // a flyby belongs to no flag (Ia Drang Lake's has none)
                 int ci = GameplayObjects.OwningControlPointIndex(cps, v.Position, v.OsId, true);
                 if (ci >= 0) { var c = cps[ci].Position; vehSegs.Add(vp); vehSegs.Add(new Vector3(c.X, c.Y, c.Z)); }
             }
@@ -4839,6 +5344,37 @@ void DrawGameplay()
             }
         Links(vehSegs, 0.85f, 0.45f, 0.12f);   // dim orange, matching the vehicle markers
         Links(solSegs, 0.30f, 0.78f, 0.34f);   // dim green, matching the soldier markers
+    }
+
+    // Flyby spawners: the flight each one takes - its vehicle's MEASURED flight (FlybyPresets), out of the spawner along
+    // its heading, with a tick every 5 seconds, until the game takes it away. Red: from where it would run into the
+    // ground. Leaving the map is fine: the copy takes no damage for it (Flyby.Build), only its time to live ends it.
+    if (showVehicles && gameplayEdit.VehicleSpawns.Any(IsFlybySpawn))
+    {
+        var fly = new System.Collections.Generic.List<Vector3>();
+        var flyBad = new System.Collections.Generic.List<Vector3>();
+        for (int i = 0; i < gameplayEdit.VehicleSpawns.Count; i++)
+        {
+            var v = gameplayEdit.VehicleSpawns[i];
+            if (!IsFlybySpawn(v) || !GpVisible(GpKind.Vehicle, i)) continue;
+            if (FogCulled(new Vector3(v.Position.X, v.Position.Y, v.Position.Z))) continue;
+            if (FlybyPath(v) is not { Count: > 1 } path) continue;
+            var dst = fly;
+            float hitAt = FlybyGroundHit(path) ?? float.MaxValue;
+            for (int k = 1; k < path.Count; k++)
+            {
+                if (path[k].T >= hitAt) dst = flyBad;   // from where it would meet the ground
+                dst.Add(new Vector3(path[k - 1].X, path[k - 1].Y, path[k - 1].Z));
+                dst.Add(new Vector3(path[k].X, path[k].Y, path[k].Z));
+                if (MathF.Abs(path[k].T % 5f) < 0.01f)
+                {
+                    dst.Add(new Vector3(path[k].X, path[k].Y - 6f, path[k].Z));
+                    dst.Add(new Vector3(path[k].X, path[k].Y + 6f, path[k].Z));
+                }
+            }
+        }
+        Links(fly, 0.45f, 0.8f, 1f);      // sky blue
+        Links(flyBad, 1f, 0.35f, 0.3f);   // red: into the ground
     }
 
     if (showControlPoints && gameplayEdit.ControlPoints.Count > 0)
@@ -9194,6 +9730,7 @@ void BakeObjectLightmaps()
     {
         if (lmSelectedOnly && !multi.Contains(oi)) continue;
         var o = so.Objects[oi];
+        if (meshLib.TryGetAnimationChain(o.Template, out _)) continue;   // it moves: no lightmap can follow it
         bool any = false; int k = 0;
         foreach (var meshName in meshLib.LodGeometryNames(o.Template))
         {
@@ -9391,7 +9928,7 @@ void FinishObjectLightmapBake()
     else if (LevelLightmapPalette() is { } levelPal && (levelPal.Usable || lmSelectedOnly)) { lmPalette = levelPal; lmPaletteReplaced = false; }
     else lmPaletteReplaced = true;
     int baked = 0, noUnwrap = 0, lodMaps = 0, uniform = 0;
-    var tracedColour = new List<(string Key, Texture2D Tex)>();
+    var tracedColour = new List<(string Key, Texture2D Tex, double MetresPerUv)>();
     lmColourNote = "";
     for (int i = 0; i < jobs.Count; i++)
     {
@@ -9431,7 +9968,7 @@ void FinishObjectLightmapBake()
         // A traced map for a mesh the game lights per vertex is solved per channel: 24-bit too (BfVietnam reads a
         // 24-bit map exactly as written - measured).
         bool rgbMap = lmColour || (lmJobColour is { } jc && i < jc.Length && jc[i]);
-        if (rgbMap && !lmColour && (!gameIsBf1942 || lmPhysical is not null)) { tracedColour.Add(($"{fileBase}_{x}-{y}-{z}.tga", tex)); continue; }
+        if (rgbMap && !lmColour && (!gameIsBf1942 || lmPhysical is not null)) { tracedColour.Add(($"{fileBase}_{x}-{y}-{z}.tga", tex, RefractorForge.Render.LightmapBudget.MetresPerUv(jobs[i].Mesh))); continue; }
         bakedObjectLightmaps[$"{fileBase}_{x}-{y}-{z}.tga"] = rgbMap ? TgaTexture.EncodeRgb24(tex) : EncodeGreyLightmap(tex, lmPalette);
     }
     lmJobColour = null;
@@ -9454,7 +9991,23 @@ void FinishObjectLightmapBake()
         // Saving a .tga still retires a .dds of the same name (the game would read the .dds over it).
         bool dxt = false;
         double cost = dxt ? RefractorForge.Render.LightmapBudget.Dxt1CostPerTexel : 3.0;
-        var plan = RefractorForge.Render.LightmapBudget.Fit(tracedColour.Select(t => t.Tex).ToList(), LightmapColourBudgetBytes(), cost);
+        // Halved by sharpness, not by size: the map with the most texels a metre goes first (see LightmapBudget.Fit).
+        var plan = RefractorForge.Render.LightmapBudget.Fit(tracedColour.Select(t => t.Tex).ToList(), LightmapColourBudgetBytes(), cost,
+                                                            tracedColour.Select(t => t.MetresPerUv).ToList());
+        {
+            // What the budget leaves each object: texels a metre of surface, for this plan and for the old largest-first one.
+            string Spread(RefractorForge.Render.LightmapBudget.Choice[] pl)
+            {
+                var d = new List<double>();
+                for (int k = 0; k < pl.Length; k++)
+                    if (pl[k].Colour && double.IsFinite(tracedColour[k].MetresPerUv) && tracedColour[k].MetresPerUv > 0)
+                        d.Add((tracedColour[k].Tex.Width >> pl[k].Halvings) / tracedColour[k].MetresPerUv);
+                d.Sort();
+                return d.Count == 0 ? "-" : $"worst {d[0]:0.0}, 10% {d[d.Count / 10]:0.0}, median {d[d.Count / 2]:0.0}, 90% {d[d.Count * 9 / 10]:0.0} texels/m";
+            }
+            var oldPlan = RefractorForge.Render.LightmapBudget.Fit(tracedColour.Select(t => t.Tex).ToList(), LightmapColourBudgetBytes(), cost);
+            Console.WriteLine($"   Lightmap sharpness within the budget: {Spread(plan)} (halving the largest first would give {Spread(oldPlan)}).");
+        }
         int grey = 0, halved = 0; long bytes = 0, counted = 0; double err = 0; int errMaps = 0;
         // The careful DXT1 fit (DxtEncoder.EncodeDxt1MippedCareful) costs several times the plain one: every map is
         // encoded here first, across all cores, so the render thread does not stall for minutes on a big level.
@@ -9469,7 +10022,7 @@ void FinishObjectLightmapBake()
             });
         for (int i = 0; i < tracedColour.Count; i++)
         {
-            var (key, tex) = tracedColour[i];
+            var (key, tex, _) = tracedColour[i];
             var p = plan[i];
             if (!p.Colour) { bakedObjectLightmaps[key] = EncodeGreyLightmap(RefractorForge.Render.LightmapBudget.Grey(tex), lmPalette); grey++; continue; }
             var t = tex;
@@ -9724,6 +10277,7 @@ void OnRender(double dt)
     lastFps = dt > 0 ? 1.0 / dt : lastFps;
     if (pathmapPreviewT > 0f) { pathmapPreviewT -= (float)dt; if (pathmapPreviewT <= 0f) pathmapPreviewOpen = false; }   // auto-close the post-save pathmap preview
     appClock += dt;              // advance the water-ripple animation
+    FollowFlyby((float)dt);      // Follow with camera: ride behind a flyby preview
     if (meshViewerOpen && meshViewerAutoRotate) meshViewerYaw += (float)dt * 0.6f;   // spin the model viewer
     Stage("ui: imgui.Update");
     imgui.Update((float)dt);     // begin a new ImGui frame
@@ -9883,6 +10437,7 @@ void OnRender(double dt)
             glObjects.HiddenIndices = HiddenIndexSet();
             glObjects.LightShares = gameLighting && !gameIsBf1942 ? StaticLightShares(ld) : null;
             glObjects.IllumFor = IllumFor;
+            glObjects.AnimFor = AnimFor;
             glObjects.Draw(gl, objProg, uMvpO, uModelO, uColorO, uUseTexO, uAlphaTestO, uTintO,
                            cam.ViewProjection, multi, selected, new Vector3(1.5f, 1.4f, 0.4f), LockedIndices());
 
@@ -9941,6 +10496,11 @@ void OnRender(double dt)
                               : vSel ? new Vector3(1.5f, 1.4f, 0.4f) : Vector3.One;
                     glObjects.DrawMesh(gl, objProg, uMvpO, uModelO, uColorO, uUseTexO, uAlphaTestO, uTintO,
                                        cam.ViewProjection, $"veh::{veh}", vmesh, spawnWorld, vTint);
+                    // Flyby preview: the aircraft flying its predicted path, on the viewport's animation clock (Layers >
+                    // Animate objects) - the spawner itself stays where it is, as the handle to edit it by.
+                    if (showAnimations && IsFlybySpawn(v) && FlybyPreviewWorld(v) is Matrix4x4 flyWorld)
+                        glObjects.DrawMesh(gl, objProg, uMvpO, uModelO, uColorO, uUseTexO, uAlphaTestO, uTintO,
+                                           cam.ViewProjection, $"veh::{veh}", vmesh, flyWorld, Vector3.One);
                 }
             }
 
@@ -11241,12 +11801,19 @@ void Inspector()
         var accent = Theme.Accent;
         ImGui.TextColored(accent, Loc.T("Place mode"));
         ImGui.TextDisabled(Loc.T("What to place:"));
-        if (ImGui.RadioButton(Loc.TL("Static object"), gpPlaceKind is null)) gpPlaceKind = null;
+        if (ImGui.RadioButton(Loc.TL("Static object"), gpPlaceKind is null && !placeOrbit)) { gpPlaceKind = null; placeOrbit = false; }
         if (ImGui.RadioButton(Loc.TL("Control Point"), gpPlaceKind == GpKind.ControlPoint)) gpPlaceKind = GpKind.ControlPoint;
-        if (ImGui.RadioButton(Loc.TL("Vehicle Spawn"), gpPlaceKind == GpKind.Vehicle)) gpPlaceKind = GpKind.Vehicle;
-        if (ImGui.RadioButton(Loc.TL("Soldier Spawn"), gpPlaceKind == GpKind.Soldier)) gpPlaceKind = GpKind.Soldier;
+        if (ImGui.RadioButton(Loc.TL("Vehicle Spawn"), gpPlaceKind == GpKind.Vehicle && !gpPlaceFlyby)) { gpPlaceKind = GpKind.Vehicle; gpPlaceFlyby = false; }
+        if (ImGui.RadioButton(Loc.TL("Flyby"), gpPlaceKind == GpKind.Vehicle && gpPlaceFlyby)) { gpPlaceKind = GpKind.Vehicle; gpPlaceFlyby = true; placeOrbit = false; }
+        Theme.Tip(Loc.T("A plane or helicopter that flies itself past every minute or so and is taken away again,\nas the MiG21 over Ia Drang Lake does. Set it up in the Inspector once it is placed."));
+        if (ImGui.RadioButton(Loc.TL("Circling aircraft"), placeOrbit)) { placeOrbit = true; gpPlaceKind = null; browserTemplate = null; }
+        Theme.Tip(Loc.T("An aircraft flying an exact circle for ever: an animated object, the circle round where you click.\nSilent, cannot be shot, never despawns - unlike a Flyby. Set it up in the Inspector's Animation."));
+        if (ImGui.RadioButton(Loc.TL("Soldier Spawn"), gpPlaceKind == GpKind.Soldier)) { gpPlaceKind = GpKind.Soldier; placeOrbit = false; }
         ImGui.Separator();
-        if (gpPlaceKind is GpKind gk)
+        if (placeOrbit) ImGui.TextWrapped(Loc.T("Click the terrain: the middle of the circle. It flies 150 m above it, 800 m round, a lap a minute."));
+        if (gpPlaceKind == GpKind.Vehicle && gpPlaceFlyby)
+            ImGui.TextWrapped(Loc.T("Click the terrain: the flyby spawner goes 40 m above it, its nose along the way the camera looks."));
+        else if (gpPlaceKind is GpKind gk)
             ImGui.TextWrapped($"Click the terrain to place a {(gk == GpKind.ControlPoint ? "control point" : gk == GpKind.Vehicle ? "vehicle spawn" : "soldier spawn")}, then tune it with Move / Rotate.");
         else if (browserTemplate is not null)
         {
@@ -11291,7 +11858,9 @@ void Inspector()
             };
             hist.Do(new GameplaySetItemCommand(gameplayEdit, gpKind, gpIndex, nu, null));
         }
-        if (gpKind == GpKind.Vehicle)
+        if (gpKind == GpKind.Vehicle && IsFlybySpawn(gameplayEdit.VehicleSpawns[gpIndex]))
+            ImGui.TextDisabled(string.Format(Loc.T("Spawns {0} - set it in Flyby below."), SpawnVehicleName(gameplayEdit.VehicleSpawns[gpIndex])));
+        else if (gpKind == GpKind.Vehicle)
         {
             // Pick the vehicle from the catalog (current value appended if it's a custom/unlisted template),
             // or type a custom name in the field below.
@@ -11350,7 +11919,8 @@ void Inspector()
                 evTtl = v.TimeToLive; evDist = v.Distance; evDmgLost = v.DamageWhenLost; evMaxSpawned = v.MaxNrOfObjectSpawned;
                 evVeh1 = v.Vehicle1; evVeh2 = v.Vehicle2;
             }
-            if (gpKind == GpKind.Vehicle) SpawnTeamAdvice(gpIndex);   // a ship whose built-in spawns belong to the other team
+            if (gpKind == GpKind.Vehicle && !IsFlybySpawn(gameplayEdit.VehicleSpawns[gpIndex])) SpawnTeamAdvice(gpIndex);   // a ship whose built-in spawns belong to the other team
+            if (gpKind == GpKind.Vehicle) FlybyPanel(gpIndex);   // Ia Drang Lake's flyby: a plane or helicopter flying itself past
             if (gpKind == GpKind.Soldier && ImGui.Button(Loc.TL("Edit Soldier Spawn...")))
             {
                 var s = (SoldierSpawnDef)gameplayEdit.GetItem(GpKind.Soldier, gpIndex);
@@ -11381,7 +11951,7 @@ void Inspector()
     ImGui.Text(ShortName(o.Template));
     ImGui.TextDisabled(Loc.T("Template: ") + o.Template);
     // Flag objects that render as a diamond (no mesh resolved) + WHY, so a missing platform etc. is diagnosable.
-    if (meshLib is not null && !meshLib.TryGet(o.Template, out _) && !meshLib.TryGetAssembledMesh(o.Template, out _))
+    if (meshLib is not null && !meshLib.TryGet(o.Template, out _) && !meshLib.TryGetAssembledMesh(o.Template, out _) && !IsDrawnAnimation(o.Template))
         ImGui.TextColored(new Vector4(1f, 0.55f, 0.3f, 1f),
             meshLib.HasMeshEntry(o.Template) ? "mesh not shown: .sm present but failed to parse" : "mesh not found in loaded archives");
     // What the object's mesh carries for collision, and its AI mesh - the two things a mapper asks about when bots or
@@ -11478,6 +12048,95 @@ void Inspector()
         Theme.Tip(Loc.T("Applies the brightness to the selected object(s) and saves the level - the same save as Ctrl+S."));
         ImGui.SameLine();
         if (ImGui.Button(Loc.TL("All decals..."))) OpenBrightenDialog();
+    }
+
+    // Animation: any static object can be given a preset - a spin, a bounce or a wobble - built from the engine's own
+    // spinning bundles (ObjectAnimation; both games, measured on the rf_anim test levels).
+    {
+        Theme.Section(Loc.T("ANIMATION"));
+        var aw = AnimWrappers();
+        bool isAnim = RefractorForge.Formats.Con.ObjectAnimation.IsWrapper(o.Template) && aw.ContainsKey(o.Template);
+        if (!animUiFor.Equals(o.Template, StringComparison.OrdinalIgnoreCase))
+        {
+            if (isAnim) animUi = aw[o.Template].Settings;
+            animUiFor = o.Template;
+            // An orbit carrying an aircraft shows that aircraft; anything else starts from (this object).
+            orbitVehicleUi = isAnim && RefractorForge.Formats.Con.Flyby.IsDisplay(aw[o.Template].Child)
+                ? FlyableVehicles().Select(f => f.Vehicle).FirstOrDefault(v => RefractorForge.Formats.Con.Flyby.DisplayName(v)
+                      .Equals(aw[o.Template].Child, StringComparison.OrdinalIgnoreCase)) ?? "" : "";
+        }
+        ImGui.TextDisabled(isAnim ? string.Format(Loc.T("Animated: {0}"), aw[o.Template].Settings.Describe) : Loc.T("Not animated"));
+        if (isAnim) Theme.Tip(string.Format(Loc.T("Wraps {0}."), aw[o.Template].Child));
+        int preset = Math.Max(0, (int)animUi.Preset - 1);
+        if (Cbo(Loc.TL("Preset##anim"), ref preset, new[] { Loc.T("Spin"), Loc.T("Bounce"), Loc.T("Wobble"), Loc.T("Orbit") }, 4))
+        {
+            animUi = animUi with { Preset = (RefractorForge.Formats.Con.AnimPreset)(preset + 1) };
+            if (animUi.Preset == RefractorForge.Formats.Con.AnimPreset.Orbit && animUi.Period < 5f)
+                animUi = animUi with { Period = 60f, Height = 150f, Lean = 20f, Radius = 800f, Speed = 1f };
+        }
+        switch (animUi.Preset)
+        {
+            case RefractorForge.Formats.Con.AnimPreset.Spin:
+            {
+                int ax = (int)animUi.Axis;
+                if (Cbo(Loc.TL("Axis##anim"), ref ax, new[] { Loc.T("Turntable"), Loc.T("Tumble"), Loc.T("Roll") }, 3))
+                    animUi = animUi with { Axis = (RefractorForge.Formats.Con.SpinAxis)ax };
+                Theme.Tip(Loc.T("Turntable: about the vertical. Tumble: end over end. Roll: about the line it faces along.\nA tumble or a roll turns about the object's middle."));
+                float sp = animUi.Speed;
+                if (SldF(Loc.TL("Speed (deg/s)##anim"), ref sp, -360f, 360f, "%.0f")) animUi = animUi with { Speed = sp };
+                Theme.Tip(Loc.T("Degrees a second; below zero turns the other way."));
+                break;
+            }
+            case RefractorForge.Formats.Con.AnimPreset.Bounce:
+            {
+                float h = animUi.Height, per = animUi.Period;
+                if (SldF(Loc.TL("Height (m)##anim"), ref h, 0.05f, 3f, "%.2f")) animUi = animUi with { Height = h };
+                Theme.Tip(Loc.T("How far it travels, bottom to top. Its lowest point is where it was placed."));
+                if (SldF(Loc.TL("Seconds per bounce##anim"), ref per, 0.2f, 10f, "%.1f")) animUi = animUi with { Period = per };
+                break;
+            }
+            case RefractorForge.Formats.Con.AnimPreset.Orbit:
+            {
+                // What circles: an aircraft of the game's (a display copy - it only looks like it), or the object itself.
+                var fl = FlyableVehicles();
+                var names = new[] { Loc.T("(this object)") }.Concat(fl.Select(f => f.Vehicle)).ToArray();
+                int vsel = Math.Max(0, Array.FindIndex(names, n => n.Equals(orbitVehicleUi, StringComparison.OrdinalIgnoreCase)));
+                if (Cbo(Loc.TL("Circling##anim"), ref vsel, names, names.Length)) orbitVehicleUi = vsel == 0 ? "" : names[vsel];
+                Theme.Tip(Loc.T("An aircraft circles as a copy that only looks like it - no sound, it cannot be shot, it never\nlands or leaves. Or pick (this object) to send the object itself round."));
+                float rad = animUi.Radius, per = animUi.Period, hgt = animUi.Height, bank = animUi.Lean;
+                if (SldF(Loc.TL("Radius (m)##anim"), ref rad, 20f, 4000f, "%.0f")) animUi = animUi with { Radius = rad };
+                if (SldF(Loc.TL("Seconds a lap##anim"), ref per, 5f, 600f, "%.0f")) animUi = animUi with { Period = per };
+                Theme.Tip(string.Format(Loc.T("{0:0} m/s round the circle."), 2 * MathF.PI * animUi.Radius / Math.Max(1f, animUi.Period)));
+                if (SldF(Loc.TL("Height (m)##orbit"), ref hgt, 0f, 1000f, "%.0f")) animUi = animUi with { Height = hgt };
+                Theme.Tip(Loc.T("How far above where the object stands it flies. The object stands in the middle of its circle."));
+                if (SldF(Loc.TL("Bank (deg)##anim"), ref bank, 0f, 60f, "%.0f")) animUi = animUi with { Lean = bank };
+                bool ccw = animUi.Speed < 0;
+                if (ImGui.Checkbox(Loc.TL("Anticlockwise##anim"), ref ccw)) animUi = animUi with { Speed = ccw ? -1f : 1f };
+                break;
+            }
+            case RefractorForge.Formats.Con.AnimPreset.Wobble:
+            {
+                float l = animUi.Lean, per = animUi.Period;
+                if (SldF(Loc.TL("Lean (deg)##anim"), ref l, 1f, 45f, "%.0f")) animUi = animUi with { Lean = l };
+                Theme.Tip(Loc.T("It leans by this much and the lean goes round, while it keeps facing the same way."));
+                if (SldF(Loc.TL("Seconds per circle##anim"), ref per, 0.2f, 10f, "%.1f")) animUi = animUi with { Period = per };
+                break;
+            }
+        }
+        bool animCol = animUi.Collision;
+        if (ImGui.Checkbox(Loc.TL("Collision##anim"), ref animCol)) animUi = animUi with { Collision = animCol };
+        Theme.Tip(Loc.T("Off: nothing of the object collides, as on the test levels. On: the moving parts carry collision -\nwhether the game collides properly with a MOVING object has not been tried yet."));
+        int nSel = Math.Max(1, multi.Count);
+        if (ImGui.Button(string.Format(Loc.T("Apply to {0} object(s)"), nSel) + "##animapply"))
+            ApplyAnimation(animUi, animUi.Preset == RefractorForge.Formats.Con.AnimPreset.Orbit && orbitVehicleUi.Length > 0
+                                   ? RefractorForge.Formats.Con.Flyby.DisplayName(orbitVehicleUi) : null);
+        Theme.Tip(Loc.T("Every selected object gets this animation (one undo step). Save writes it into the level.\nAn animated object keeps no baked lightmap: the game lights it with its own sun. Any sound it plays\nkeeps playing - the NVA radio is a radio that bounces."));
+        bool anyAnim = multi.Any(i => i >= 0 && i < so.Objects.Count && RefractorForge.Formats.Con.ObjectAnimation.IsWrapper(so.Objects[i].Template)) || isAnim;
+        if (anyAnim)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button(Loc.TL("Remove animation"))) ApplyAnimation(new RefractorForge.Formats.Con.AnimSettings(RefractorForge.Formats.Con.AnimPreset.None));
+        }
     }
 
     // Sound emitter: edit the .ssc script this object loads (shared by every placement of the template).
@@ -14097,6 +14756,132 @@ void FinishLmReadyApply(RefractorForge.Formats.Con.LightmapReady.Output output,
 // Make the copies visible to the mesh library before anything is saved: the viewport draws them on their patched
 // meshes, and the bake resolves them to the geometry names the game will look their lightmaps up by. Also used when
 // a collaborator's copies arrive, and harmless to repeat.
+// Every animation wrapper the open level defines: its unsaved script if there is one, else the saved one.
+Dictionary<string, (string Child, RefractorForge.Formats.Con.AnimSettings Settings)> AnimWrappers()
+{
+    if (animWrappers is null || animWrappersFor != levelDir)
+    {
+        string rel = $"Objects/{RefractorForge.Formats.Con.ObjectAnimation.Folder}/Objects.con";
+        animWrappers = RefractorForge.Formats.Con.ObjectAnimation.ReadManifest(PendingText(rel) ?? ReadLevelText(rel));
+        animWrappersFor = levelDir;
+    }
+    return animWrappers;
+}
+
+// How a placed animated object has moved from the pose its mesh is drawn in, at the viewport's clock (or at rest while
+// "Animate objects" is off). Null for anything that is not an animation wrapper.
+Matrix4x4? AnimFor(int objIndex, string tmpl)
+{
+    if (meshLib is null || !RefractorForge.Formats.Con.ObjectAnimation.IsWrapper(tmpl) || !meshLib.TryGetAnimationChain(tmpl, out var ch)) return null;
+    return ch.FromRest(showAnimations ? (float)appClock : 0f);
+}
+
+// Give every selected object a preset - or, with AnimPreset.None, take it off - as one undo step. Each object is wrapped
+// in a level-local template of spinning bundles holding the object itself (ObjectAnimation); the wrappers are written
+// to Objects/RF_Animation on Save. A lightmap-ready copy is animated as its ORIGINAL object: the copy draws only by its
+// lightmap, and nothing that moves keeps one.
+// The animation scripts of the level, written: every wrapper, the display copies the orbits carry, the run lines - and
+// shown at once.
+void WriteAnimationFiles(Dictionary<string, (string Child, RefractorForge.Formats.Con.AnimSettings Settings)> wrappers)
+{
+    if (meshLib is null) return;
+    string extra = DisplayCopiesFor(wrappers);
+    var files = RefractorForge.Formats.Con.ObjectAnimation.Files(wrappers, gameIsBf1942, extra);
+    foreach (var (rel, b) in files) QueueLevelFile(rel, b);
+    string? oc = PendingText("Objects/Objects.con") ?? ReadLevelText("Objects/Objects.con");
+    var ocb = System.Text.Encoding.Latin1.GetBytes(RefractorForge.Formats.Con.DecalObject.PatchObjectsCon(oc, RefractorForge.Formats.Con.ObjectAnimation.RunLine));
+    QueueLevelFile("Objects/Objects.con", ocb); files.Add(("Objects/Objects.con", ocb));
+    if ((PendingText("Init.con") ?? ReadLevelText("Init.con")) is { } init)
+    {
+        var patched = RefractorForge.Formats.Con.LightmapReady.PatchInitCon(init);
+        if (patched != init) { var ib = System.Text.Encoding.Latin1.GetBytes(patched); QueueLevelFile("Init.con", ib); files.Add(("Init.con", ib)); }
+    }
+    meshLib.AddScripts($"Objects/{RefractorForge.Formats.Con.ObjectAnimation.Folder}/Objects.con",
+                       RefractorForge.Formats.Con.ObjectAnimation.ScriptFile(wrappers, gameIsBf1942, extra));
+    BroadcastLevelFiles(RefractorForge.Formats.Con.ObjectAnimation.Folder, files);
+}
+
+// The display copies (Flyby.DisplayCopy) the level's orbits carry: an aircraft that only looks like itself.
+string DisplayCopiesFor(Dictionary<string, (string Child, RefractorForge.Formats.Con.AnimSettings Settings)> wrappers)
+{
+    var sb = new System.Text.StringBuilder();
+    var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var (_, (child, _)) in wrappers)
+    {
+        if (!RefractorForge.Formats.Con.Flyby.IsDisplay(child) || !done.Add(child)) continue;
+        var veh = FlyableVehicles().Select(f => f.Vehicle).FirstOrDefault(v => RefractorForge.Formats.Con.Flyby.DisplayName(v).Equals(child, StringComparison.OrdinalIgnoreCase));
+        if (veh is not null && RefractorForge.Formats.Con.Flyby.DisplayCopy(TemplatesIndex(), veh, gameIsBf1942) is { } text) sb.Append(text);
+    }
+    return sb.ToString();
+}
+
+// Place > Circling aircraft: a plane (the one last chosen, else the MiG21 / Spitfire) circling 800 m round the click,
+// 150 m up, a lap a minute - an animated static object, so it flies exactly that circle for ever, in silence.
+void PlaceOrbit(Vec3 ground, float radius = 800f)
+{
+    if (so is null || hist is null || meshLib is null) return;
+    if (DefaultFlybyVehicle() is not { } veh) { Toast(Loc.T("No plane or helicopter found in the loaded archives.")); return; }
+    var wrappers = AnimWrappers();
+    var s = new RefractorForge.Formats.Con.AnimSettings(RefractorForge.Formats.Con.AnimPreset.Orbit, Speed: 1f, Height: 150f,
+                                                       Period: 60f, Lean: 20f, Radius: radius);
+    string child = RefractorForge.Formats.Con.Flyby.DisplayName(veh);
+    string wrapper = RefractorForge.Formats.Con.ObjectAnimation.WrapperName(child, s);
+    wrappers[wrapper] = (child, s);
+    WriteAnimationFiles(wrappers);
+    var id = Guid.NewGuid().ToString("N");
+    hist.Do(new AddObject(id, wrapper, ground, Vec3.Zero));
+    SyncMarkers(); RebuildObjects(); UploadMarkers(); RebuildCatalog();
+    selected = so.Objects.FindIndex(o => o.Id == id);
+    multi.Clear(); if (selected >= 0) multi.Add(selected);
+    orbitVehicleUi = veh;
+    animUiFor = "";
+    Toast(string.Format(Loc.T("A {0} now circles here: {1}. Save writes it into the level."), veh, s.Describe));
+}
+
+void ApplyAnimation(RefractorForge.Formats.Con.AnimSettings s, string? orbitChild = null)
+{
+    if (so is null || meshLib is null) return;
+    var wrappers = AnimWrappers();
+    var lmMan = ReadLmReadyManifest();
+    var idx = new SortedSet<int>(multi);
+    if (selected >= 0) idx.Add(selected);
+    bool none = s.Preset == RefractorForge.Formats.Con.AnimPreset.None;
+    var cmds = new List<IEditCommand>();
+    foreach (int i in idx)
+    {
+        if (i < 0 || i >= so.Objects.Count) continue;
+        var x = so.Objects[i];
+        string child = x.Template;
+        if (RefractorForge.Formats.Con.ObjectAnimation.IsWrapper(child) && wrappers.TryGetValue(child, out var was)) child = was.Child;
+        else if (lmMan.OriginalOf(child) is { } orig) child = orig;
+        // An orbit may carry an aircraft instead of the object itself (Place > Circling aircraft).
+        if (s.Preset == RefractorForge.Formats.Con.AnimPreset.Orbit && !string.IsNullOrEmpty(orbitChild)) child = orbitChild;
+        string target = child;
+        if (!none)
+        {
+            var si = s with { PivotY = 0f };
+            // A tumble or a roll turns about the object's middle, not its feet, so it does not swing through the ground.
+            if (s.Preset == RefractorForge.Formats.Con.AnimPreset.Spin && s.Axis != RefractorForge.Formats.Con.SpinAxis.Turntable
+                && meshLib.TryGetRenderMesh(child, out var cm) && cm is not null && cm.Positions.Length > 0)
+                si = si with { PivotY = MathF.Round((cm.Positions.Min(q => q.Y) + cm.Positions.Max(q => q.Y)) * 0.5f, 2) };
+            target = RefractorForge.Formats.Con.ObjectAnimation.WrapperName(child, si);
+            wrappers[target] = (child, si);
+        }
+        else if (!RefractorForge.Formats.Con.ObjectAnimation.IsWrapper(x.Template)) continue;   // nothing to take off
+        if (!target.Equals(x.Template, StringComparison.Ordinal)) cmds.Add(new RetemplateObject(x.Id, target));
+    }
+    if (cmds.Count == 0) { Toast(none ? Loc.T("None of the selected objects is animated.") : Loc.T("The selected objects already move that way.")); return; }
+    if (!none) WriteAnimationFiles(wrappers);
+    if (hist is not null) hist.Do(new CompositeCommand(cmds));
+    else foreach (var c in cmds) c.Apply(so);
+    SyncMarkers(); RebuildObjects(); UploadMarkers(); RebuildCatalog();
+    string msg = none
+        ? string.Format(Loc.T("Animation taken off {0} object(s)."), cmds.Count)
+        : string.Format(Loc.T("{0} object(s) now {1}. Save writes it into the level; animated objects are left out of lightmap bakes."), cmds.Count, s.Describe);
+    Console.WriteLine(msg);
+    Toast(msg);
+}
+
 void RegisterLmReadyWithLibrary()
 {
     if (meshLib is null) return;
@@ -19550,7 +20335,7 @@ void BuildUi()
                     // tool); a static template selects it for the browser. All are drag sources too.
                     if (ImGui.Selectable(special ? Loc.T(t) + "###gp_" + t : ShortName(t), !special && browserTemplate == t))
                     {
-                        if (GpKindForDrag(t) is GpKind k) { gpPlaceKind = k; tool = Array.IndexOf(toolNames, "Place"); mapper = 2; }
+                        if (GpKindForDrag(t) is GpKind k) { gpPlaceKind = k; gpPlaceFlyby = false; tool = Array.IndexOf(toolNames, "Place"); mapper = 2; }
                         else { browserTemplate = t; if (isPf) { gpPlaceKind = null; tool = Array.IndexOf(toolNames, "Place"); mapper = 2; } }
                     }
                     // Double-click a real mesh template -> open the 3D model viewer.

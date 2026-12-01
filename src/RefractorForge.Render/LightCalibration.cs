@@ -32,7 +32,7 @@ namespace RefractorForge.Render;
 /// coloured one and with a flat one on a mesh that has no unwrap. <see cref="FindBlackQuads"/>,
 /// <see cref="SampleBoard"/> and <see cref="SolveLight"/> then read a screenshot back into numbers.</para>
 /// </summary>
-public static class LightCalibration
+public static partial class LightCalibration
 {
     // ---------------------------------------------------------------------------------------------------------
     // The board

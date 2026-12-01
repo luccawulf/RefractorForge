@@ -154,6 +154,89 @@ settings. Animated models come in as static objects in their rest pose.
 - Select an object and the Inspector says what its mesh carries — *Collision: COL01 312 faces, COL02 1,204 faces*
   — and which AI mesh file it gets (or *AI mesh: none*).
 
+### Animating objects (Inspector ▸ Animation) — both games
+
+Any static object can move on its own in the game: a fan that spins, a radio that bounces while it plays, a sign that
+wobbles. Select one or more objects, pick a preset, set it, and press **Apply to N object(s)** (one undo step);
+**Remove animation** puts them back. Save writes it into the level. The viewport plays it (Layers ▸ *Animate
+objects* stops it at rest).
+
+| Preset | Settings | What it does |
+|---|---|---|
+| **Spin** | Axis (Turntable / Tumble / Roll), Speed (deg/s, below zero the other way) | turns forever; a tumble or a roll turns about the object's middle |
+| **Bounce** | Height (m), Seconds per bounce | straight up and down without turning; its lowest point is where you placed it |
+| **Wobble** | Lean (deg), Seconds per circle | leans, and the lean goes round, while it keeps facing the same way |
+| **Orbit** | Circling (an aircraft, or the object itself), Radius, Seconds a lap, Height, Bank, Anticlockwise | flies round a circle about where it stands, nose first and banked in |
+
+- **How it works:** the game's engines can only spin a part at a constant speed (BF1942's windmill does). A bounce is
+  three spins stacked so their ends cancel into a straight line; a wobble is two opposite spins round a tilt. The
+  object is wrapped in a small level-local template of those spins (`Objects/RF_Animation`, named `rfanim_...`), and
+  its placement points at the wrapper. Tried in both games on test levels: everything moved as described.
+- **Collision** is off by default: the object does not collide, as on the test levels. Ticking *Collision* gives the
+  moving parts collision; whether the game handles a MOVING solid properly has not been tried.
+- **No baked light:** an animated object is left out of the lightmap bakes and the traced scene - a lightmap cannot
+  follow something that moves - so the game lights it with its own sun. A lightmap-ready copy is animated as its
+  original object.
+- **Sound keeps playing:** an object that plays a sound (the NVA radio) still plays it while it moves.
+
+### Flybys (Place ▸ Flyby, Inspector ▸ Flyby) — planes and helicopters
+
+A plane or helicopter that flies itself past every minute or so and is taken away again - the MiG21 that crosses
+Ia Drang Lake. In **Place** mode pick **Flyby** and click the terrain: the spawner goes 60 m above the click, its nose
+along the way the camera looks. Any existing vehicle spawner can become one too (Inspector ▸ **Flyby...**). Each vehicle
+starts from a **preset measured on the dedicated server** (its settings, start pitch and flight), and the viewport
+draws the flight it will take: a blue line with a tick every 5 seconds, until the game takes it away.
+
+| Setting | Plane | Helicopter |
+|---|---|---|
+| **Vehicle** | any plane in the loaded archives (its preset is loaded) | any helicopter (BfVietnam) |
+| **Thrust (x)** | 1 = Ia Drang Lake's rocket thrust, scaled by the plane's mass | - |
+| **Wing lift** / **Nose down** | the wing lift as a share of its own (the preset's) | how far it flies tilted forward, in degrees |
+| **Turn** | the rudder held over: below zero left, above zero right | - (a helicopter cannot be made to turn) |
+| **Climb (deg)** | the nose above the horizon at the start - the spawner's pitch | set by *Nose down* |
+| **Every / Gone after** | seconds between passes, and seconds after it leaves before the game takes it away | the same |
+
+Changes take effect at once - picking a vehicle swaps the model, letting go of a slider rebuilds its copy (one undo
+step each; copies you tune past are not saved). **Remove flyby** turns it back into an ordinary spawner.
+
+**Watching it:** with Layers ▸ *Animate objects* on, the viewport flies each flyby along its line, as at round start.
+**Preview** launches the selected one now; **Follow with camera** rides behind it for the whole flight and waits at
+the spawner between passes (select anything else to let the camera go). The flight follows the settings: Thrust,
+Wing lift and a helicopter's Nose down are worked out from the measured preset - the panel says when that is an
+estimate. Nothing of the preview is saved.
+
+**The route:** nothing flies it, so its route is one straight line or (a plane) one steady turn. **Aim at...** then a
+click on the ground turns the flyby to head straight for that point; **Bend toward...** then a click sets the rudder
+so the path passes as near that point as a steady turn can. Aim first, then bend. The line is the measured flight -
+it shows where it goes, not every metre of the gentle up-and-down a plane flies.
+
+What the measurements showed (the editor warns, in red, where the path would meet the ground):
+- **Leaving the map is fine.** The game gives every vehicle 999999 damage for sitting empty outside the world - past
+  the combat area or over deathMaterial - which blew a flyby up the moment it left the playable ground, and kept one
+  spawned out there from flying at all. The copy turns that off (`damageForBeingOutSideWorld 0`), so it flies on - 9 km
+  past the edge of Ia Drang Lake in the test - until its time to live runs out (*Gone after*), and it can spawn out
+  over the void too.
+- **Keep it high.** A plane spawns at rest and sinks 20-60 m getting up to speed (the A-1 about 55 m); a turn sinks it
+  faster the harder it turns. When the path would meet the ground the panel says after how many seconds.
+- **Planes** fly at about 125-160 m/s. The MiG21 keeps Ia Drang Lake's recipe (wing cut to 1/8, 17 deg nose up);
+  the others fly better with every horizontal surface cut alike, and the F-4 and the AC-47 start nose DOWN or they
+  pitch straight up. Measured turns: the MiG21 about 7 deg a second at 0.3, 24 at 1.
+- **Helicopters**: with nobody aboard a helicopter's rotor engine does not run, so the copy's rotor is a rocket - and
+  then its own flight model holds it up. Its tilt decides the rest: 8-10 deg nose down holds its height at 20-26 m/s,
+  more sinks. Its tail cannot be made to turn it.
+- **How it works:** a control held at one value (`minRotation` = `maxRotation`) stays there with nobody in the seat,
+  so the editor adds a level-local COPY of the vehicle (`rf_flyby_...`) with its engine and wings changed, and the
+  spawner spawns the copy. The stock vehicle is left alone. The copy goes into every game mode's
+  `ObjectSpawnTemplates.con`, ahead of the spawners.
+- **Circling aircraft (Place ▸ Circling aircraft)** is the other way to have a plane overhead: an animated object -
+  a copy of the aircraft that only looks like it (`rfshow_...`), carried round an exact circle about where you click
+  (800 m round, 150 m up, a lap a minute; change it in the Inspector's Animation ▸ Orbit). It flies that circle for ever,
+  in silence, cannot be shot and never despawns - put the circle mostly off the map and it passes over once a lap.
+  Not yet tried in game: whether the game hides a far-flung part of an object when its middle is out of sight.
+- **Test levels:** `rf_flyby` (BfVietnam, from Ia Drang Lake: every plane and helicopter on its preset, and a MiG21
+  turning right) and `rf_flyby42` (BF1942, from El Alamein - not measured: Ia Drang Lake's recipe on every plane, which
+  may be far too strong for WWII planes). Each flyby launches 30 s into the round and every minute or so after.
+
 ### Prefabs (multi-object stamps)
 Select several objects, then **Edit ▸ Save Selection as Prefab…**. Saved prefabs appear in the Object
 Library and stamp the whole group with one click.

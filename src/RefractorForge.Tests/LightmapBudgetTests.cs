@@ -93,4 +93,23 @@ public class LightmapBudgetTests
         Assert.Equal(54, g.Rgba[0]);
         Assert.Equal(g.Rgba[0], g.Rgba[2]);
     }
+
+    /// <summary>al_vietnas, 2026-11-30: halving the largest maps first cut the big buildings to 256 px (1-3 texels a
+    /// metre) while small props kept theirs, and interior shadows came out as blobs. With each map's surface known, the
+    /// map with the most texels a metre goes first.</summary>
+    [Fact]
+    public void With_the_surface_known_the_sharpest_map_is_halved_first()
+    {
+        // A 1024 map on a big building whose unwrap spreads 100 m of surface across the map
+        // and a 512 map on a crate with 2 m across it: the crate is far sharper.
+        var maps = new[] { Flat(1024, 200, 150, 90), Flat(512, 200, 150, 90) };
+        var metresPerUv = new[] { 100.0, 2.0 };       // building: 10.2 texels/m; crate: 256 texels/m
+        long full = 1024L * 1024 * 3 + 512L * 512 * 3;
+        var plan = LightmapBudget.Fit(maps, full - 1, 3.0, metresPerUv);
+        Assert.Equal(0, plan[0].Halvings);            // the building keeps its 1024
+        Assert.Equal(1, plan[1].Halvings);            // the crate gives way, and that is enough
+
+        var old = LightmapBudget.Fit(maps, full - 1, 3.0);
+        Assert.Equal(1, old[0].Halvings);             // the size rule would have taken it from the building
+    }
 }

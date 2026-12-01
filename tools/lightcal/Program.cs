@@ -141,6 +141,98 @@ if (cmd == "build")
     foreach (var n in m.Notes) Console.WriteLine("  note: " + n);
     return;
 }
+if (cmd == "buildanim")
+{
+    // buildanim <base level.rfa> <outDir> <name> [--bf1942] : the animation test level (LightCalibration.Animation).
+    bool b42 = args.Contains("--bf1942");
+    var ao = b42
+        ? new LC.AnimOptions(args[1], args[3], args[2], LC.Site.ElAlamein, true, "eu_cart_M1", "Eubarrel_M1", 0.35f)
+        : new LC.AnimOptions(args[1], args[3], args[2], LC.Site.Hue, false, "o_Bench_M1", "o_NVARadio_M1", 0.35f);
+    Directory.CreateDirectory(args[2]);
+    var dest = Path.Combine(args[2], args[3] + ".rfa");
+    if (File.Exists(dest)) File.Delete(dest);
+    var am = LC.BuildAnimationLevel(ao);
+    File.WriteAllText(Path.Combine(args[2], args[3] + ".animation.json"), JsonSerializer.Serialize(am, json));
+    Console.WriteLine($"{dest}  {new FileInfo(dest).Length:N0} bytes; spawn at {am.Viewer[0]:0}/{am.Viewer[1]:0.#}/{am.Viewer[2]:0}, facing north");
+    foreach (var a in am.Objects) Console.WriteLine($"  {a.Id}  {a.Template,-16} at {a.X}/{a.Y}/{a.Z}  {a.Expect}");
+    foreach (var n in am.Notes) Console.WriteLine("  note: " + n);
+    return;
+}
+if (cmd == "flyby")
+{
+    // flyby <objects.rfa> <vehicle> ["thrust=1 lift=0.125 turn=0 nose=0"] [--bf1942] : print the flyby copy of a vehicle.
+    bool b42 = args.Contains("--bf1942");
+    var rest = args.Skip(1).Where(a => a != "--bf1942").ToArray();
+    var idx = LC.IndexArchive(rest[0]);
+    var parts = RefractorForge.Formats.Con.Flyby.Inspect(idx, rest[1]);
+    if (parts is null) { Console.WriteLine($"{rest[1]}: not a plane or helicopter."); return; }
+    var s = rest.Length > 2 ? RefractorForge.Formats.Con.FlybySettings.Parse(rest[2]) : RefractorForge.Formats.Con.FlybySettings.For(parts.Kind);
+    Console.WriteLine($"{parts.Vehicle}: {parts.Kind}, mass {parts.Mass}, engines {string.Join(", ", parts.Engines.Select(e => $"{e.Name} (max {e.Max})"))}, "
+        + $"main wings {string.Join(", ", parts.MainWings.Select(w => $"{w.Name} ({w.Lift})"))}, rudders {string.Join(", ", parts.Rudders.Select(r => $"{r.Name} ({r.Throw})"))}, "
+        + $"pitch {parts.PitchEngine?.Name ?? "-"}, tail {parts.TailEngine?.Name ?? "-"}");
+    var r = RefractorForge.Formats.Con.Flyby.Build(idx, rest[1], s, b42)!;
+    foreach (var n in r.Notes) Console.WriteLine("note: " + n);
+    Console.WriteLine(r.Marker);
+    Console.Write(r.Text);
+    return;
+}
+if (cmd == "flytrace")
+{
+    // flytrace <level.flyby.json> <seconds> <out.csv> [process] : follow the flybys in a running dedicated server (FlyTrace).
+    using var doc = JsonDocument.Parse(File.ReadAllText(args[1]));
+    var sp = doc.RootElement.GetProperty("Flybys").EnumerateArray()
+        .Select(e => new FlyTrace.Spawn(e.GetProperty("Id").GetString()!, e.GetProperty("X").GetSingle(), e.GetProperty("Y").GetSingle(),
+                                        e.GetProperty("Z").GetSingle(), e.GetProperty("Heading").GetSingle())).ToList();
+    Environment.ExitCode = FlyTrace.Run(args.Length > 4 ? args[4] : "bfvietnam_w32ded", sp, double.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture), args[3], 1500f);
+    return;
+}
+if (cmd == "showcopy")
+{
+    // showcopy <objects.rfa> <vehicle> [--bf1942] : print the display copy (what the vehicle looks like, nothing else).
+    var t = RefractorForge.Formats.Con.Flyby.DisplayCopy(LC.IndexArchive(args[1]), args[2], args.Contains("--bf1942"));
+    Console.Write(t ?? "(nothing to show)\n");
+    return;
+}
+if (cmd == "flybylist")
+{
+    // flybylist <objects.rfa> : every vehicle that can fly a flyby.
+    foreach (var (v, k) in RefractorForge.Formats.Con.Flyby.FlyableVehicles(LC.IndexArchive(args[1]))) Console.WriteLine($"{k,-10} {v}");
+    return;
+}
+if (cmd == "buildflyby")
+{
+    // buildflyby <base level.rfa> <outDir> <name> <objects.rfa> [--bf1942] : the flyby test level (LightCalibration.Flyby).
+    bool b42 = args.Contains("--bf1942");
+    var (planes, helis) = args.Contains("--heliturn") ? (new List<LC.FlybyTest>(), LC.HelicopterTurnFlybys())
+                        : args.Contains("--helitest") ? (new List<LC.FlybyTest>(), LC.HelicopterRocketFlybys())
+                        : args.Contains("--boundstest") ? LC.InBoundsFlybys()
+                        : args.Contains("--starttest") ? (LC.StartEnginesFlybys(), new List<LC.FlybyTest>())
+                        : args.Contains("--spooltest") ? (LC.SpoolFlybys(), new List<LC.FlybyTest>())
+                        : args.Contains("--spawntest") ? (LC.SpawnConditionFlybys(), new List<LC.FlybyTest>())
+                        : args.Contains("--copytest") ? (LC.CopyOrderFlybys(), new List<LC.FlybyTest>())
+                        : b42 ? (LC.Bf1942Flybys(), new List<LC.FlybyTest>()) : LC.BfVietnamFlybys();
+    // --site x,z puts the viewing spot elsewhere (any level); --keep-statics leaves the level's objects in.
+    var site = b42 ? LC.Site.ElAlamein : LC.Site.Hue;
+    if (Array.IndexOf(args, "--site") is int si && si >= 0 && si + 1 < args.Length)
+    {
+        var xz = args[si + 1].Split(',');
+        site = new LC.Site(int.Parse(xz[0]), int.Parse(xz[1]), int.Parse(xz[1]));
+    }
+    // --cal <list> builds a calibration level: each flyby of the list in a lane of its own, 90 m apart, 150 m up.
+    bool cal = Array.IndexOf(args, "--cal") is int ci && ci >= 0 && ci + 1 < args.Length;
+    if (cal) { planes = LC.ReadCalibrationList(args[Array.IndexOf(args, "--cal") + 1]); helis = new List<LC.FlybyTest>(); }
+    var fo = new LC.FlybyOptions(args[1], args[3], args[2], site, b42, args[4], planes, helis, args.Contains("--keep-statics"),
+                                 cal ? 90f : 45f, cal ? 150f : 60f, cal);
+    Directory.CreateDirectory(args[2]);
+    var dest = Path.Combine(args[2], args[3] + ".rfa");
+    if (File.Exists(dest)) File.Delete(dest);
+    var fm = LC.BuildFlybyLevel(fo);
+    File.WriteAllText(Path.Combine(args[2], args[3] + ".flyby.json"), JsonSerializer.Serialize(fm, json));
+    Console.WriteLine($"{dest}  {new FileInfo(dest).Length:N0} bytes; spawn at {fm.Viewer[0]:0}/{fm.Viewer[1]:0.#}/{fm.Viewer[2]:0}");
+    foreach (var a in fm.Flybys) Console.WriteLine($"  {a.Id,-4} {a.Copy,-34} at {a.X}/{a.Y}/{a.Z} heading {a.Heading:0}  {a.Expect}");
+    foreach (var n in fm.Notes) Console.WriteLine("  note: " + n);
+    return;
+}
 if (cmd == "check")
 {
     var arc = new RefractorFlatArchive(args[1]);
@@ -242,8 +334,11 @@ if (cmd == "drop")
     // first; the repack copies everything else as raw regions.
     var path = args[1];
     var lvl = new RefractorFlatArchive(path);
-    var rx = new System.Text.RegularExpressions.Regex(args[2], System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    var gone = lvl.Entries.Select(e => Fwd(e.Name)).Where(n => rx.IsMatch(n)).ToList();
+    // "@file": exact archive paths, one per line, instead of a pattern.
+    var listed = args[2].StartsWith("@") ? new HashSet<string>(File.ReadAllLines(args[2][1..]).Select(l => l.Trim()).Where(l => l.Length > 0), StringComparer.OrdinalIgnoreCase) : null;
+    var rx = new System.Text.RegularExpressions.Regex(listed is null ? args[2] : "^$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    var gone = lvl.Entries.Select(e => Fwd(e.Name)).Where(n => listed is not null ? listed.Contains(n) : rx.IsMatch(n)).ToList();
+    if (listed is not null) Console.WriteLine($"{listed.Count} path(s) listed, {gone.Count} found in the archive");
     foreach (var n in gone.Take(40)) Console.WriteLine("   drop " + n);
     Console.WriteLine($"{gone.Count} entr(ies) to drop.");
     if (!args.Contains("--write") || gone.Count == 0) { Console.WriteLine("dry run - add --write"); return; }
@@ -252,7 +347,7 @@ if (cmd == "drop")
     Console.WriteLine("backup: " + bak);
     RefractorFlatArchive.RepackToFile(path, lvl, new Dictionary<string, byte[]>(), gone);
     var check = new RefractorFlatArchive(path);
-    Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}); {check.Entries.Count(e => rx.IsMatch(Fwd(e.Name)))} matching left.");
+    Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}); {check.Entries.Count(e => listed is not null ? listed.Contains(Fwd(e.Name)) : rx.IsMatch(Fwd(e.Name)))} matching left.");
     return;
 }
 
@@ -290,6 +385,24 @@ if (cmd == "extract")
     Directory.CreateDirectory(args[3]);
     foreach (var e in arc.Entries.Where(x => Fwd(x.Name).Contains(args[2], StringComparison.OrdinalIgnoreCase)))
         File.WriteAllBytes(Path.Combine(args[3], Fwd(e.Name).Split('/').Last().ToLowerInvariant()), arc.Read(e));
+    return;
+}
+
+if (cmd == "extracttree")
+{
+    // extracttree <archive.rfa> <path substring> <outDir> [ext,ext] : write every matching entry out at its full path.
+    var arc = new RefractorFlatArchive(args[1]);
+    var exts = args.Length > 4 ? args[4].Split(',') : null;
+    int n = 0;
+    foreach (var e in arc.Entries.Where(x => Fwd(x.Name).Contains(args[2], StringComparison.OrdinalIgnoreCase)))
+    {
+        var rel = Fwd(e.Name);
+        if (exts is not null && !exts.Any(x => rel.EndsWith("." + x, StringComparison.OrdinalIgnoreCase))) continue;
+        var dst = Path.Combine(args[3], rel.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+        File.WriteAllBytes(dst, arc.Read(e)); n++;
+    }
+    Console.WriteLine($"{n} file(s) written under {args[3]}");
     return;
 }
 
@@ -555,6 +668,101 @@ if (cmd == "lmsound")
         RefractorFlatArchive.RepackToFile(path, lvl, add);
         var check = new RefractorFlatArchive(path);
         int ok = add.Count(kv => check.Entries.FirstOrDefault(x => Fwd(x.Name).Equals(kv.Key, StringComparison.OrdinalIgnoreCase)) is { } e && check.Read(e).AsSpan().SequenceEqual(kv.Value));
+        Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}), {ok} of {add.Count} written entries read back identical.");
+    }
+    return;
+}
+
+if (cmd == "flybymend" || cmd == "flybysound")
+{
+    // flybymend <level.rfa> <objects.rfa> [<objects.rfa> ...] [--write] : bring the level's flyby copies up to what
+    // Flyby.Build writes now (it mends a level saved before): their sound scripts pointed back at the originals' files,
+    // and each copy's root given damageForBeingOutSideWorld 0 so leaving the map does not destroy it. The objects
+    // archives go highest priority first (echo, then BfVietnam). Nothing outside the flyby copies changes.
+    var path = args[1];
+    var lvl = new RefractorFlatArchive(path);
+    var objArcs = args.Skip(2).Where(a => !a.StartsWith("--")).Select(a => new RefractorFlatArchive(a)).ToList();
+    var idx = RefractorForge.Formats.Con.ObjectTemplateIndex.Build(objArcs.SelectMany(arc => arc.Entries
+        .Where(e => e.Name.EndsWith(".con", StringComparison.OrdinalIgnoreCase))
+        .Select(e => (Fwd(e.Name), Encoding.Latin1.GetString(arc.Read(e))))).ToList());
+    var have = new HashSet<string>(objArcs.SelectMany(a => a.Entries.Select(e => Fwd(e.Name))), StringComparer.OrdinalIgnoreCase);
+    var add = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+    int changed = 0, problems = 0;
+    foreach (var e in lvl.Entries.Where(x => Fwd(x.Name).EndsWith("/ObjectSpawnTemplates.con", StringComparison.OrdinalIgnoreCase)))
+    {
+        var text = Encoding.Latin1.GetString(lvl.Read(e));
+        var manifest = RefractorForge.Formats.Con.Flyby.ReadManifest(text);
+        if (manifest.Count == 0) continue;
+        string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+        var lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        var hashes = manifest.Keys.ToDictionary(k => k[^6..], k => k, StringComparer.OrdinalIgnoreCase);
+        // The copies whose root already has the line.
+        var safe = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? owner = null;
+        foreach (var l in lines)
+        {
+            var q = l.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (q.Length >= 3 && q[0].Equals("ObjectTemplate.create", StringComparison.OrdinalIgnoreCase)) owner = q[2];
+            else if (q.Length >= 2 && owner is not null && q[0].Equals("ObjectTemplate.damageForBeingOutSideWorld", StringComparison.OrdinalIgnoreCase)) safe.Add(owner);
+        }
+        string? cur = null, orig = null; int here = 0;
+        Console.WriteLine($"== {Fwd(e.Name)}: {manifest.Count} flyby copies");
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var p = lines[i].Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (p.Length >= 3 && p[0].Equals("ObjectTemplate.create", StringComparison.OrdinalIgnoreCase))
+            {
+                // A flyby copy's own templates: the root (the copy's name) and <original>_fb<hash>.
+                cur = p[2]; orig = null;
+                if (manifest.TryGetValue(cur, out var m))
+                {
+                    orig = m.Vehicle;
+                    if (!safe.Contains(cur))
+                    {
+                        lines.Insert(i + 1, "rem flyby: not destroyed for leaving the map - only its spawner's time to live ends it");
+                        lines.Insert(i + 2, "ObjectTemplate.damageForBeingOutSideWorld 0");
+                        i += 2; here++;
+                        Console.WriteLine($"add  {cur}: damageForBeingOutSideWorld 0");
+                    }
+                    else Console.WriteLine($"ok   {cur}: already safe outside the map");
+                }
+                else if (System.Text.RegularExpressions.Regex.Match(cur, "^(.+)_fb([0-9a-fA-F]{6})$") is { Success: true } mm && hashes.ContainsKey(mm.Groups[2].Value))
+                    orig = mm.Groups[1].Value;
+                continue;
+            }
+            if (orig is null || p.Length < 2 || !p[0].Equals("ObjectTemplate.loadSoundScript", StringComparison.OrdinalIgnoreCase)) continue;
+            if (p[1].StartsWith("../../../../")) { Console.WriteLine($"ok   {cur}: already {p[1]}"); continue; }
+            var ot = idx.Get(orig);
+            int li = ot is null ? -1 : ot.Lines.FindIndex(l => l.Trim().Equals(lines[i].Trim(), StringComparison.OrdinalIgnoreCase));
+            string? snd = li < 0 ? null : RefractorForge.Formats.Con.Flyby.SoundScriptFromCopy(ot!.SourceOf(li), p[1]);
+            if (snd is null)
+            {
+                lines[i] = $"rem RefractorForge: {p[1]} left out - where the original reads it from is not known, and a sound the copy cannot find crashes the level";
+                Console.WriteLine($"drop {cur}: {p[1]} - {orig} {(ot is null ? "not defined in these archives" : "has no such line")}; commented out");
+                problems++;
+            }
+            else
+            {
+                string target = snd.StartsWith("../../../../") ? snd["../../../../".Length..] : snd;
+                bool exists = have.Contains(target);
+                if (!exists) problems++;
+                lines[i] = $"{p[0]} {snd}";
+                Console.WriteLine($"fix  {cur}: {p[1]} -> {snd}  [{(exists ? "file found" : "FILE NOT FOUND")}] (from {ot!.SourceOf(li)})");
+            }
+            here++;
+        }
+        if (here > 0) { add[Fwd(e.Name)] = Encoding.Latin1.GetBytes(string.Join(nl, lines)); changed += here; }
+    }
+    Console.WriteLine($"{changed} line(s) to mend, {problems} problem(s).");
+    if (args.Contains("--write") && changed > 0)
+    {
+        if (problems > 0) { Console.WriteLine("Not written: fix the problems first."); return; }
+        string bak = path + ".before_flybymend_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        File.Copy(path, bak);
+        Console.WriteLine("backup: " + bak);
+        RefractorFlatArchive.RepackToFile(path, lvl, add);
+        var check = new RefractorFlatArchive(path);
+        int ok = add.Count(kv => check.Entries.FirstOrDefault(x => Fwd(x.Name).Equals(kv.Key, StringComparison.OrdinalIgnoreCase)) is { } ce && check.Read(ce).AsSpan().SequenceEqual(kv.Value));
         Console.WriteLine($"repacked: {check.Entries.Count} entries (was {lvl.Entries.Count}), {ok} of {add.Count} written entries read back identical.");
     }
     return;
@@ -1188,6 +1396,61 @@ if (cmd == "uvclass")
         var cen = (V3(m.Vertices[a]) + V3(m.Vertices[b]) + V3(m.Vertices[c])) / 3 - c0;
         Console.WriteLine($"uv ({u:0.000},{v:0.000}) tex ({rgba[o]},{rgba[o + 1]},{rgba[o + 2]},{rgba[o + 3]})  n ({n.X:0.0},{n.Y:0.0},{n.Z:0.0})  at ({cen.X:0.00},{cen.Y:0.00},{cen.Z:0.00})");
     }
+    return;
+}
+
+if (cmd == "lmreal")
+{
+    // lmreal <level.rfa> [top] : every object lightmap AS WRITTEN - its size, its mesh's surface, and the texels a metre
+    // that surface really gets through the mesh's unwrap - worst first among the big ones. What decides how sharp a
+    // baked shadow on that object is in the game.
+    var arc = new RefractorFlatArchive(args[1]);
+    int top = args.Length > 2 ? int.Parse(args[2]) : 40;
+    var meshes = arc.Entries.Where(e => Fwd(e.Name).EndsWith(".sm", StringComparison.OrdinalIgnoreCase))
+                            .ToDictionary(e => Path.GetFileNameWithoutExtension(Fwd(e.Name)), e => e, StringComparer.OrdinalIgnoreCase);
+    var meshInfo = new Dictionary<string, (double Area, double Uv)?>(StringComparer.OrdinalIgnoreCase);
+    var rows = new List<(string Name, int Size, double Area, double Tpm)>();
+    long totalBytes = 0;
+    foreach (var e in arc.Entries.Where(x => Fwd(x.Name).Contains("/ObjectLightMaps/", StringComparison.OrdinalIgnoreCase)
+                                          && Fwd(x.Name).EndsWith(".tga", StringComparison.OrdinalIgnoreCase)))
+    {
+        var raw = arc.Read(e); totalBytes += raw.Length;
+        int w = raw[12] | raw[13] << 8;
+        string leaf = Path.GetFileNameWithoutExtension(Fwd(e.Name));
+        var mm = System.Text.RegularExpressions.Regex.Match(leaf, @"^(.*)_(-?\d+)-(-?\d+)-(-?\d+)$");
+        if (!mm.Success) continue;
+        string mesh = mm.Groups[1].Value;
+        if (!meshInfo.TryGetValue(mesh, out var mi))
+        {
+            mi = null;
+            if (meshes.TryGetValue(mesh, out var me))
+            {
+                try
+                {
+                    var sm = StandardMesh.Parse(arc.Read(me)); double area = 0, uv = 0;
+                    foreach (var m in sm.Lods[0])
+                    {
+                        if (m.LightmapUvs.Length == 0) continue;
+                        foreach (var (a, b, c) in m.Faces)
+                        {
+                            area += Vector3.Cross(V3(m.Vertices[b]) - V3(m.Vertices[a]), V3(m.Vertices[c]) - V3(m.Vertices[a])).Length() / 2;
+                            var (ua, va) = m.LightmapUvs[a]; var (ub, vb) = m.LightmapUvs[b]; var (uc, vc) = m.LightmapUvs[c];
+                            uv += Math.Abs((ub - ua) * (vc - va) - (uc - ua) * (vb - va)) / 2;
+                        }
+                    }
+                    if (area > 0) mi = (area, uv);
+                }
+                catch { }
+            }
+            meshInfo[mesh] = mi;
+        }
+        if (mi is not { } inf) continue;
+        rows.Add((leaf, w, inf.Area, Math.Sqrt(inf.Uv * w * w / inf.Area)));
+    }
+    Console.WriteLine($"{rows.Count} object lightmaps with a mesh in the level, {totalBytes / 1048576.0:0} MB of lightmap files");
+    Console.WriteLine("size histogram: " + string.Join("  ", rows.GroupBy(r => r.Size).OrderBy(g => g.Key).Select(g => $"{g.Key}px x{g.Count()}")));
+    foreach (var r in rows.Where(r => r.Area > 60).OrderBy(r => r.Tpm).Take(top))
+        Console.WriteLine($"{r.Tpm,6:0.0} texels/m  {r.Size,5}px  {r.Area,8:0} m2  {r.Name}");
     return;
 }
 

@@ -56,7 +56,13 @@ public static class LightmapBudget
 
     /// <summary>As <see cref="Fit(IReadOnlyList{Texture2D}, long)"/>, with each texel costing <paramref name="bytesPerTexel"/>
     /// of the budget (3 for a 24-bit file, <see cref="Dxt1CostPerTexel"/> for DXT1).</summary>
-    public static Choice[] Fit(IReadOnlyList<Texture2D> maps, long budgetBytes, double bytesPerTexel)
+    /// <param name="metresPerUv">Per map, how many metres of its mesh's surface one unit of its lightmap's width covers
+    /// (<see cref="MetresPerUv"/>). Given, the map with the MOST TEXELS PER METRE is halved first, so a tight budget
+    /// brings every object toward the same sharpness. Without it the largest map is halved first - which on al_vietnas
+    /// (2,067 maps, 700 MB) cut its big buildings from 1024 to 256 px, 1-3 texels a metre, while crates kept theirs:
+    /// interior shadows came out as soft blobs.</param>
+    public static Choice[] Fit(IReadOnlyList<Texture2D> maps, long budgetBytes, double bytesPerTexel,
+                               IReadOnlyList<double>? metresPerUv = null)
     {
         var res = new Choice[maps.Count];
         var side = new int[maps.Count];
@@ -68,13 +74,24 @@ public static class LightmapBudget
             side[i] = Math.Max(maps[i].Width, maps[i].Height);
             if (colour) total += (long)(maps[i].Width * (long)maps[i].Height * bytesPerTexel);
         }
-        // Halve the largest, one at a time. Ties go to the earlier map, so the same bake gives the same files.
+        // The key a map is halved by: its texels per metre of surface when that is known, else its size. A map whose
+        // mesh gave no measure takes the middle of the others, so it is neither spared nor sacrificed.
+        var mpu = new double[maps.Count];
+        if (metresPerUv is not null)
+        {
+            var valid = metresPerUv.Where(v => double.IsFinite(v) && v > 0).OrderBy(v => v).ToList();
+            double mid = valid.Count > 0 ? valid[valid.Count / 2] : 1.0;
+            for (int i = 0; i < maps.Count; i++)
+                mpu[i] = i < metresPerUv.Count && double.IsFinite(metresPerUv[i]) && metresPerUv[i] > 0 ? metresPerUv[i] : mid;
+        }
+        double Key(int i) => metresPerUv is null ? side[i] : side[i] / mpu[i];
+        // Halve the sharpest (or largest), one at a time. Ties go to the earlier map, so the same bake gives the same files.
         var order = Enumerable.Range(0, maps.Count).Where(i => res[i].Colour).ToList();
         while (total > budgetBytes)
         {
             int pick = -1;
             foreach (int i in order)
-                if (side[i] / 2 >= MinSide && (pick < 0 || side[i] > side[pick])) pick = i;
+                if (side[i] / 2 >= MinSide && (pick < 0 || Key(i) > Key(pick))) pick = i;
             if (pick < 0) break;                                   // everything is at the floor: nothing more to give
             int h = res[pick].Halvings;
             long now = (long)(((long)maps[pick].Width >> h) * (maps[pick].Height >> h) * bytesPerTexel);
@@ -83,6 +100,34 @@ public static class LightmapBudget
             res[pick] = new Choice(true, h + 1);
         }
         return res;
+    }
+
+    /// <summary>
+    /// How many metres of a mesh's surface one unit of lightmap width covers through its unwrap: sqrt(surface area /
+    /// area the unwrap covers in UV space). A map of side S then gives S / this texels a metre. NaN when the mesh has no
+    /// usable unwrap.
+    /// </summary>
+    public static double MetresPerUv(MeshLibrary.Mesh mesh)
+    {
+        var uvs = mesh.LightmapUvs; var pos = mesh.Positions;
+        if (uvs is null) return double.NaN;
+        double area = 0, uv = 0;
+        foreach (var part in mesh.Parts)
+        {
+            var idx = part.Indices;
+            for (int t = 0; t + 2 < idx.Length; t += 3)
+            {
+                int a = idx[t], b = idx[t + 1], c = idx[t + 2];
+                if ((uint)a >= (uint)pos.Length || (uint)b >= (uint)pos.Length || (uint)c >= (uint)pos.Length) continue;
+                if ((uint)a >= (uint)uvs.Length || (uint)b >= (uint)uvs.Length || (uint)c >= (uint)uvs.Length) continue;
+                var ua = uvs[a]; var ub = uvs[b]; var uc = uvs[c];
+                double u2 = Math.Abs((ub.X - ua.X) * (uc.Y - ua.Y) - (uc.X - ua.X) * (ub.Y - ua.Y)) / 2;
+                if (!double.IsFinite(u2)) continue;
+                area += System.Numerics.Vector3.Cross(pos[b] - pos[a], pos[c] - pos[a]).Length() / 2;
+                uv += u2;
+            }
+        }
+        return uv > 1e-9 && area > 0 ? Math.Sqrt(area / uv) : double.NaN;
     }
 
     /// <summary>The map at half its size each way, each texel the mean of four.</summary>

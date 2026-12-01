@@ -130,6 +130,7 @@ public sealed class MeshLibrary
         _memScripts.RemoveAll(s => s.Source.Equals(source, StringComparison.OrdinalIgnoreCase));
         _memScripts.Add((source, text));
         _templatesByMeshStem = null;   // rebuilt from the geometry maps below on next use
+        _chainCache.Clear(); _animCache.Clear(); _animRestCache.Clear();
         foreach (var t in ParseConTemplates(text))
         {
             if (t.Name.Length == 0) continue;
@@ -634,6 +635,8 @@ public sealed class MeshLibrary
     public bool TryGetRenderMesh(string template, out Mesh mesh)
     {
         if (TryGetAssembledMesh(template, out var a) && a is not null) { mesh = a; return true; }
+        // An animation preset's wrapper: its object, in the wrapper's rest pose (it has no mesh of its own).
+        if (TryGetAnimatedRestMesh(template, out var anim)) { mesh = anim; return true; }
         // Generic multi-part STATIC objects (a Bundle/LodObject with child templates) BEFORE the single-mesh path. A
         // Bundle root that ALSO carries its own ObjectTemplate.geometry — e.g. the galleon rGalleonAnchored_Hull = hull
         // + ~30 addTemplate masts/sails/rigging/railings, or Bocage's landrep1_supply repair depot — would otherwise
@@ -884,6 +887,93 @@ public sealed class MeshLibrary
         return flat is not null;
     }
 
+    /// <summary>One spinning bundle of an <see cref="AnimChain"/>: where its frame sits in its parent's, the pivot it turns
+    /// about and its speed (deg/s; x = yaw, y = pitch, z = roll, as placements turn).</summary>
+    public sealed record AnimStage(Matrix4x4 Local, Vector3 Pivot, Vector3 SpeedDeg);
+
+    /// <summary>
+    /// A template that is only spinning bundles round ONE object: a root bundle with no mesh of its own and one child, a
+    /// chain of single-child bundles (spinning ones and plain ones of its own) down to the object - what an animation
+    /// preset writes (<c>ObjectAnimation</c>: a bounce is three stacked spins, a wobble two round a tilt). Nested bundles
+    /// turn in their parent's frame (measured in both games), so the object's place at time t is <see cref="At"/>.
+    /// </summary>
+    public sealed record AnimChain(string Leaf, Matrix4x4 LeafLocal, AnimStage[] Stages)
+    {
+        /// <summary>The object's transform relative to the placed template at <paramref name="t"/> seconds.</summary>
+        public Matrix4x4 At(float t)
+        {
+            var m = LeafLocal;
+            for (int k = Stages.Length - 1; k >= 0; k--)
+            {
+                var st = Stages[k];
+                var spin = Matrix4x4.CreateTranslation(-st.Pivot)
+                         * Matrix4x4.CreateFromYawPitchRoll(st.SpeedDeg.X * t * MathF.PI / 180f, st.SpeedDeg.Y * t * MathF.PI / 180f,
+                                                            st.SpeedDeg.Z * t * MathF.PI / 180f)
+                         * Matrix4x4.CreateTranslation(st.Pivot);
+                m = m * spin * st.Local;
+            }
+            return m;
+        }
+
+        /// <summary>From the pose the template is drawn in (t = 0) to the pose at <paramref name="t"/>.</summary>
+        public Matrix4x4 FromRest(float t) => Matrix4x4.Invert(At(0f), out var inv) ? inv * At(t) : Matrix4x4.Identity;
+    }
+
+    private readonly Dictionary<string, AnimChain?> _chainCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Mesh?> _animRestCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The template's animation chain, or false when it is not one (see <see cref="AnimChain"/>).</summary>
+    public bool TryGetAnimationChain(string template, out AnimChain chain)
+    {
+        chain = null!;
+        if (string.IsNullOrWhiteSpace(template)) return false;
+        if (_chainCache.TryGetValue(template, out var cached)) { chain = cached!; return cached is not null; }
+        EnsureAllTemplates();
+        AnimChain? found = null;
+        if (_allTemplates!.TryGetValue(template, out var root) && !root.IsRotational && !root.IsLod
+            && string.IsNullOrEmpty(root.Geometry) && root.Children.Count == 1)
+        {
+            var stages = new List<AnimStage>();
+            var acc = Matrix4x4.Identity;
+            var node = root;
+            for (int depth = 0; depth < 24; depth++)
+            {
+                var (child, pos, rot) = node.Children[0];
+                var local = Matrix4x4.CreateFromYawPitchRoll(Rad(rot.X), Rad(rot.Y), Rad(rot.Z)) * Matrix4x4.CreateTranslation(pos) * acc;
+                _allTemplates.TryGetValue(child, out var ct);
+                // Only the chain's own bundles are walked through - named after the root, as a preset names them - so a
+                // stock object that happens to be a one-child bundle is the object, not more chain.
+                bool own = ct is not null && child.StartsWith(template + "_", StringComparison.OrdinalIgnoreCase)
+                           && string.IsNullOrEmpty(ct.Geometry) && !ct.IsLod && ct.Children.Count == 1;
+                if (own && ct!.IsRotational && ct.RotSpeed != Vector3.Zero)
+                { stages.Add(new AnimStage(local, ct.Pivot, ct.RotSpeed)); acc = Matrix4x4.Identity; node = ct; continue; }
+                if (own && !ct!.IsRotational) { acc = local; node = ct; continue; }
+                if (stages.Count > 0 && !(ct?.IsRotational ?? false)) found = new AnimChain(child, local, stages.ToArray());
+                break;
+            }
+        }
+        _chainCache[template] = found;
+        chain = found!;
+        return found is not null;
+    }
+
+    /// <summary>The object of an animation chain in its rest pose (t = 0), as one mesh - what the viewport draws and
+    /// picks; the viewport moves it on from there with <see cref="AnimChain.FromRest"/>.</summary>
+    private bool TryGetAnimatedRestMesh(string template, out Mesh mesh)
+    {
+        mesh = null!;
+        if (_animRestCache.TryGetValue(template, out var cached)) { mesh = cached!; return cached is not null; }
+        Mesh? made = null;
+        if (TryGetAnimationChain(template, out var ch) && TryGetRenderMesh(ch.Leaf, out var leaf) && leaf is not null)
+        {
+            var rest = ch.At(0f);
+            made = leaf with { Positions = leaf.Positions.Select(p => Vector3.Transform(p, rest)).ToArray() };
+        }
+        _animRestCache[template] = made;
+        mesh = made!;
+        return made is not null;
+    }
+
     /// <summary>A continuously-spinning object part (a BF1942 RotationalBundle — windmill blades, watermill wheel, mod
     /// fans/rotors): its resolved mesh, the static placement transform from the template root to the part, the local
     /// pivot, and the per-axis rotation speed (deg/s). The editor rotates it about the pivot each frame; view-only.</summary>
@@ -898,6 +988,8 @@ public sealed class MeshLibrary
         parts = Array.Empty<AnimatedPart>();
         if (string.IsNullOrWhiteSpace(template)) return false;
         if (_animCache.TryGetValue(template, out var cached)) { parts = cached; return cached.Length > 0; }
+        // An animation chain is moved whole by the viewport (TryGetAnimationChain); its bundles are not parts as well.
+        if (TryGetAnimationChain(template, out _)) { _animCache[template] = Array.Empty<AnimatedPart>(); return false; }
         EnsureAllTemplates();
         EnsureObjectGeometry();
         var acc = new List<AnimatedPart>();
@@ -1063,6 +1155,8 @@ public sealed class MeshLibrary
     /// </summary>
     public bool TryGetSceneMesh(string template, out Mesh mesh)
     {
+        // Something that moves can neither keep a baked light nor cast a baked shadow: out of the traced scene.
+        if (TryGetAnimationChain(template, out _)) { mesh = null!; return false; }
         if (TryGetStaticAssembled(template, out var a) && a is not null) { mesh = a; return true; }
         var name = LodGeometryNames(template).FirstOrDefault();
         if (name is not null && TryGet(name, out var m) && m is not null) { mesh = m; return true; }
@@ -1382,14 +1476,17 @@ public sealed class MeshLibrary
             // Continuous object rotation (RotationalBundle: windmill blades, watermill wheel, mod fans/rotors). These
             // apply to the template itself (not a child), so no pendingChildIdx guard. Note the engine's spelling
             // "Continous". View-only: surfaced via TryGetAnimatedParts and spun per-frame in the editor.
-            else if (cmd.Equals("setContinousRotationSpeed", StringComparison.OrdinalIgnoreCase)) cur.RotSpeed = ParseVec(arg);
+            // BF1942 writes setContinousRotationSpeed; BfVietnam's scripts drop the "set" (its exe knows only the bare name).
+            else if (cmd.Equals("setContinousRotationSpeed", StringComparison.OrdinalIgnoreCase)
+                     || cmd.Equals("continousRotationSpeed", StringComparison.OrdinalIgnoreCase)) cur.RotSpeed = ParseVec(arg);
             else if (cmd.Equals("isBelowGround", StringComparison.OrdinalIgnoreCase)) cur.IsBelowGround = arg.StartsWith("1");
             else if (cmd.Equals("isEntryPoint", StringComparison.OrdinalIgnoreCase)) cur.IsEntryPoint = arg.StartsWith("1");
             else if (cmd.Equals("hasMap", StringComparison.OrdinalIgnoreCase)) cur.HasMap = arg.StartsWith("1");
             else if (cmd.Equals("createSkeleton", StringComparison.OrdinalIgnoreCase)) cur.Skeleton = arg.Trim();
             else if (cmd.Equals("loadSoundScript", StringComparison.OrdinalIgnoreCase)) cur.SoundScript = arg.Trim();
             else if (cmd.Equals("autoPlaySound", StringComparison.OrdinalIgnoreCase)) cur.AutoPlaySound = arg.StartsWith("1");
-            else if (cmd.Equals("setPivotPosition", StringComparison.OrdinalIgnoreCase)) cur.Pivot = ParseVec(arg);
+            else if (cmd.Equals("setPivotPosition", StringComparison.OrdinalIgnoreCase)
+                     || cmd.Equals("pivotPosition", StringComparison.OrdinalIgnoreCase)) cur.Pivot = ParseVec(arg);
             else if (cmd.Equals("setObjectTemplate", StringComparison.OrdinalIgnoreCase))
             {
                 // An ObjectSpawner spawns this template at runtime; for the editor we surface the SPAWNED object's mesh

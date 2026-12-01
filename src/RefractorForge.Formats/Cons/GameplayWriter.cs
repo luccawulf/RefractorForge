@@ -305,18 +305,29 @@ public static class GameplayWriter
         }
 
         var added = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        string N(int v) => v.ToString(CultureInfo.InvariantCulture);
         foreach (var s in spawns)
         {
             if (string.IsNullOrWhiteSpace(s.Vehicle) || have.Contains(s.Name) || !added.Add(s.Name)) continue;
+            string v1 = s.Vehicle1.Length > 0 ? s.Vehicle1 : s.Vehicle, v2 = s.Vehicle2.Length > 0 ? s.Vehicle2 : s.Vehicle;
+            bool flyby = Flyby.IsFlyby(v1) || Flyby.IsFlyby(v2);
             sb.Append(NL).Append("rem  Added by RefractorForge").Append(NL)
               .Append("ObjectTemplate.create ObjectSpawner ").Append(s.Name).Append(NL)
               // Each team's own vehicle when one is set (a team copy of a ship), the shared one otherwise.
-              .Append("ObjectTemplate.setObjectTemplate 1 ").Append(s.Vehicle1.Length > 0 ? s.Vehicle1 : s.Vehicle).Append(NL)
-              .Append("ObjectTemplate.setObjectTemplate 2 ").Append(s.Vehicle2.Length > 0 ? s.Vehicle2 : s.Vehicle).Append(NL)
-              .Append("ObjectTemplate.SpawnDelay 20").Append(NL)
-              .Append("ObjectTemplate.SpawnDelayAtStart 0").Append(NL)
-              .Append("ObjectTemplate.TimeToLive 120").Append(NL)
-              .Append("ObjectTemplate.Distance 200").Append(NL);
+              .Append("ObjectTemplate.setObjectTemplate 1 ").Append(v1).Append(NL)
+              .Append("ObjectTemplate.setObjectTemplate 2 ").Append(v2).Append(NL);
+            // The spawner's own timing. These used to be fixed (20 / 0 / 120 / 200) and only the NEXT save's patch put
+            // the edited values in, so a spawner placed and tuned in one session spawned with the defaults.
+            if (s.MinSpawnDelay == s.MaxSpawnDelay) sb.Append("ObjectTemplate.SpawnDelay ").Append(N(s.MinSpawnDelay)).Append(NL);
+            else sb.Append("ObjectTemplate.MinSpawnDelay ").Append(N(s.MinSpawnDelay)).Append(NL)
+                   .Append("ObjectTemplate.MaxSpawnDelay ").Append(N(s.MaxSpawnDelay)).Append(NL);
+            sb.Append("ObjectTemplate.SpawnDelayAtStart ").Append(N(s.SpawnDelayAtStart)).Append(NL)
+              .Append("ObjectTemplate.TimeToLive ").Append(N(s.TimeToLive)).Append(NL)
+              .Append("ObjectTemplate.Distance ").Append(N(s.Distance)).Append(NL);
+            if (flyby || s.DamageWhenLost != 10) sb.Append("ObjectTemplate.DamageWhenLost ").Append(N(s.DamageWhenLost)).Append(NL);
+            if (flyby || s.MaxNrOfObjectSpawned != 1) sb.Append("ObjectTemplate.maxNrOfObjectSpawned ").Append(N(s.MaxNrOfObjectSpawned)).Append(NL);
+            // A flyby belongs to neither team, as Ia Drang Lake's MiG21 spawner says.
+            if (flyby) sb.Append("ObjectTemplate.teamOnVehicle 0").Append(NL);
         }
         return sb.ToString();
     }
