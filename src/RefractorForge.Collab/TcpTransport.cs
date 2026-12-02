@@ -60,6 +60,33 @@ public sealed class TcpRelayHost
 
     private void Serve(TcpClient sock)
     {
+        // This is the connection's own thread, so an exception that leaves it ends the whole relay and drops every
+        // editor on it. Every read of the login in Converse throws when the peer resets the connection, and a port
+        // scanner resets on every probe: the live relay went down 151 times in November 2026 that way. One
+        // connection's failure ends that connection only. (Converse's own exits, and its editing loop, already let
+        // the client go themselves; this is only for what escapes them, so nobody is let go twice.)
+        var att = new Attachment();
+        try { Converse(sock, att); }
+        catch (Exception e)
+        {
+            if (att.Server is not null) att.Server.DisconnectIf(att.ClientId!, att.Endpoint!);
+            try { sock.Close(); } catch { }
+            // A reset is the network, not a fault - logging each one would fill the journal with scanners.
+            if (e is not (IOException or SocketException or ObjectDisposedException))
+                Console.Error.WriteLine($"relay: a connection ended on an unexpected error: {e}");
+        }
+    }
+
+    /// <summary>The map a connection has been attached to, once it has, so a failure can let it go again.</summary>
+    private sealed class Attachment
+    {
+        public RelayServer? Server;
+        public string? ClientId;
+        public SocketEndpoint? Endpoint;
+    }
+
+    private void Converse(TcpClient sock, Attachment att)
+    {
         using var stream = sock.GetStream();
         var reader = new StreamReader(stream, Encoding.UTF8);
         var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
@@ -122,6 +149,7 @@ public sealed class TcpRelayHost
             // own archive. Streaming first and checking afterwards is how another map's objects ended up in an
             // open level: by the time the mismatch was known, the editor had already adopted them.
             server.Attach(ep);
+            att.Server = server; att.ClientId = clientId; att.Endpoint = ep;
             server.OnLine(clientId, first);          // presence, so others see them in the lobby
 
             bool cleared = false;
@@ -150,6 +178,7 @@ public sealed class TcpRelayHost
         else
         {
             server = _server!;
+            att.Server = server; att.ClientId = clientId; att.Endpoint = ep;   // before: Register attaches, then streams
             server.Register(ep);           // single-map relay: unchanged, streams initial state to this socket
             server.OnLine(clientId, first); // process the JOIN (presence)
         }
