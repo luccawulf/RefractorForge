@@ -290,7 +290,7 @@ public readonly struct Message
             MsgType.SyncObj   => $"SYNCOBJ {Payload}",
             MsgType.SyncEnd   => "SYNCEND",
             MsgType.Op        => $"OP {Args[0]} {Args[1]} {Args[2]} {Payload}",
-            MsgType.Presence  => $"PRESENCE {Args[0]} {Args[1]} {Args[2]} {Args[3]} {Args[4]} {(Args.Length > 5 ? Args[5] : "0")}",
+            MsgType.Presence  => $"PRESENCE {Args[0]} {WireName(Args[1])} {Args[2]} {Args[3]} {Args[4]} {(Args.Length > 5 ? Args[5] : "0")}",
             MsgType.Leave     => $"LEAVE {Args[0]}",
             MsgType.Error     => $"ERROR {Payload}",
             MsgType.SeedRequest => "SEEDREQ",
@@ -337,6 +337,41 @@ public readonly struct Message
         };
     }
 
+    // A name sits in the MIDDLE of a PRESENCE line, whose fields are separated by spaces - so "First Last" pushed every
+    // field after it along by one, nobody could read the line, and that person was invisible to everyone. On the wire a
+    // name's spaces are no-break spaces (U+00A0), which every editor already released reads as part of the name and
+    // draws as a space; here they turn back into ordinary ones.
+    private const char WireSpace = '\u00A0';
+    private static string WireName(string name) => string.IsNullOrEmpty(name) ? "?" : name.Replace(' ', WireSpace);
+
+    /// <summary>The fields of a PRESENCE line (after the keyword): id, name, selection, position, then whatever follows.
+    /// Editors up to v0.36 send a name's spaces as they are, so the name is whatever lies between the id and the
+    /// selection, and the position is what says where that is. Null when there is no position.</summary>
+    private static string[]? PresenceFields(string rest)
+    {
+        var t = rest.Split(' ');
+        for (int i = 3; i < t.Length; i++)
+        {
+            if (t[i].Count(c => c == '/') != 2 || !Vec3.TryParse(t[i], out _)) continue;
+            if (i + 1 < t.Length && !float.TryParse(t[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out _)) continue;
+            var f = new List<string> { t[0], string.Join(' ', t[1..(i - 1)]).Replace(WireSpace, ' '), t[i - 1] };
+            f.AddRange(t[i..]);
+            return f.ToArray();
+        }
+        return null;
+    }
+
+    /// <summary>A PRESENCE line as the relay passes it on: untouched when every editor can read it (so fields a newer
+    /// editor adds survive), and with the name's spaces made readable when it came from an editor that sent them raw.
+    /// That is what makes someone on an older editor visible without them updating.</summary>
+    public static string RelayPresence(string line)
+    {
+        const string head = "PRESENCE ";
+        if (!line.StartsWith(head, StringComparison.Ordinal) || PresenceFields(line[head.Length..].TrimEnd('\r', '\n')) is not { } f) return line;
+        f[1] = WireName(f[1]);
+        return head + string.Join(' ', f);
+    }
+
     public static Message Decode(string line)
     {
         line = line.TrimEnd('\r', '\n');
@@ -363,7 +398,7 @@ public readonly struct Message
             }
             case "PRESENCE":
             {
-                var p = rest.Split(' ', 6);
+                var p = PresenceFields(rest) ?? throw new FormatException("a PRESENCE line with no position");
                 float heading = p.Length > 4 && float.TryParse(p[4], NumberStyles.Float, CultureInfo.InvariantCulture, out var h) ? h : 0f;
                 float pitch = p.Length > 5 && float.TryParse(p[5], NumberStyles.Float, CultureInfo.InvariantCulture, out var pi) ? pi : 0f;
                 return Presence(p[0], p[1], p[2], Vec3.Parse(p[3]), heading, pitch);

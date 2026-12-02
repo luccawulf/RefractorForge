@@ -320,7 +320,8 @@ public sealed class RelayServer
 
             case MsgType.Presence:
                 // Ephemeral; relay to others, never touches the document.
-                lock (_gate) BroadcastLocked(line, except: clientId);
+                string seen = Message.RelayPresence(line);   // a name with spaces, made readable for every editor
+                lock (_gate) BroadcastLocked(seen, except: clientId);
                 break;
 
             case MsgType.Leave:
