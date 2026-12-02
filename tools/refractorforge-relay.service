@@ -21,6 +21,9 @@ Group=refractorforge
 WorkingDirectory=/opt/refractorforge-relay
 Environment=RF_PORT=7777
 Environment=RF_PASS=change-me
+# Optional: whoever enters this key in the editor (Collab > Admin...) can kick, ban and restrict people. Leave it
+# out and there is no moderation. Keep this file mode 600.
+#Environment=RF_ADMIN_KEY=a-long-random-key
 # Backup cadence. A backup is only written when something changed in the interval, so an idle server writes
 # none and the snapshots kept are always that many distinct edited states. 15 min x 192 is roughly two days
 # of solid work, and far more of calendar time on a server people use at different hours - which is the point:

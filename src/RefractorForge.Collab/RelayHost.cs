@@ -16,6 +16,9 @@ public sealed class RelayOptions
     /// <summary>The state folder. Everything is persisted here and resumed from here on the next start.</summary>
     public string? SavePath { get; set; }
     public string? Password { get; set; }
+    /// <summary>The moderation key (<c>RF_ADMIN_KEY</c> in the environment ONLY - never an argument, which `ps`
+    /// shows to everyone). Whoever presents it can kick, ban and restrict; without it nobody can.</summary>
+    public string? AdminKey { get; set; }
     /// <summary>Minutes between timestamped backups, counted only across intervals in which something changed.
     /// A quiet server makes no backups at all, so the retained snapshots are always N distinct edited states.</summary>
     public int BackupMinutes { get; set; } = 5;
@@ -151,6 +154,9 @@ public sealed class RelayOptions
             var env = Environment.GetEnvironmentVariable("RF_PASS");
             if (!string.IsNullOrEmpty(env)) o.Password = env;
         }
+        // The admin key comes from the environment and nowhere else (see AdminKey).
+        var adminEnv = Environment.GetEnvironmentVariable("RF_ADMIN_KEY");
+        if (!string.IsNullOrEmpty(adminEnv)) o.AdminKey = adminEnv;
         error = err;
         return o;
     }
@@ -217,8 +223,9 @@ public static class RelayHost
         // only as long as the process, like everything else about an unpersisted session.
         var mapStore = string.IsNullOrEmpty(o.SavePath) ? null : new MapStore(o.SavePath);
         var relay = new RelayServer(objects, world, o.Password, baseStore, basePin, mapStore);
-        var host = new TcpRelayHost(relay, o.Bind, o.Port);
+        var host = new TcpRelayHost(relay, o.Bind, o.Port, o.AdminKey is null ? null : new Moderation(o.AdminKey));
         host.Start();
+        Console.WriteLine(o.AdminKey is null ? "  Moderation: off (no RF_ADMIN_KEY)." : "  Moderation: on - the RF_ADMIN_KEY holder can kick, ban and restrict.");
 
         string lan = "";
         try
@@ -461,8 +468,9 @@ public static class RelayHost
             catch (Exception ex) { Console.WriteLine($"  could not take the seed into the base store: {ex.Message}"); }
         }
 
-        var host = new TcpRelayHost(maps, o.Bind, o.Port);
+        var host = new TcpRelayHost(maps, o.Bind, o.Port, o.AdminKey is null ? null : new Moderation(o.AdminKey));
         host.Start();
+        Console.WriteLine(o.AdminKey is null ? "  Moderation: off (no RF_ADMIN_KEY)." : "  Moderation: on - the RF_ADMIN_KEY holder can kick, ban and restrict.");
 
         Console.WriteLine($"RefractorForge relay listening on {(Equals(o.Bind, IPAddress.Any) ? "all addresses" : o.Bind.ToString())}, port {host.Port}.");
         Console.WriteLine($"  Hosting the maps in {maps.Directory_}/ - each editor picks one after connecting.");

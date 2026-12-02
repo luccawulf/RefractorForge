@@ -78,15 +78,20 @@ public sealed class RelayServer
     /// <summary>Admin kick: match a client by exact id or a case-insensitive name prefix, tell it (Error),
     /// force its connection closed, drop it from the canonical roster, and notify the rest. Returns the kicked
     /// client's display name, or null if nothing matched.</summary>
-    public string? Kick(string idOrPrefix)
+    public string? Kick(string idOrPrefix) => Kick(idOrPrefix, "kicked by host", exactOnly: false);
+
+    /// <summary>Kick with the reason the client is shown. <paramref name="exactOnly"/>: match the client id only - a
+    /// moderator's kick names one connection, and must never fall back to whoever's name happens to start alike.</summary>
+    public string? Kick(string idOrPrefix, string reason, bool exactOnly = true)
     {
         lock (_gate)
         {
             string? target = _clients.ContainsKey(idOrPrefix) ? idOrPrefix
+                : exactOnly ? null
                 : _names.FirstOrDefault(kv => kv.Value.StartsWith(idOrPrefix, StringComparison.OrdinalIgnoreCase)).Key;
             if (target is null || !_clients.TryGetValue(target, out var ep)) return null;
             string name = _names.TryGetValue(target, out var nm) ? nm : target;
-            try { ep.Deliver(Message.Error("kicked by host").Encode()); } catch { }
+            try { ep.Deliver(Message.Error(reason).Encode()); } catch { }
             try { ep.Close(); } catch { }
             _clients.Remove(target); _names.Remove(target);
             BroadcastLocked(Message.Leave(target).Encode(), except: target);
@@ -239,12 +244,16 @@ public sealed class RelayServer
             case MsgType.Op:
                 lock (_gate)
                 {
-                    long seq = ++_seq;
                     // Route to the canonical state: object edits -> the document; TERRAIN/MATERIAL/GAMEPLAY -> the
                     // world state (kept so late joiners + a restarted server get terrain/material/vehicles too).
                     var payload = m.Payload;
                     int pv = payload.IndexOf(' ');
                     string verb = pv < 0 ? payload : payload[..pv];
+                    // An edit is "<VERB> ..." in capitals. Anything else - a leading space, an empty verb - is not
+                    // one, and is relayed to nobody: the editors' parsers are more forgiving than this check, so a
+                    // line the relay did not understand (" DEL o1") was still applied by every editor that got it.
+                    if (verb.Length == 0 || !verb.All(c => c is >= 'A' and <= 'Z')) break;
+                    long seq = ++_seq;
                     bool isFile = verb == "FILE";
                     try
                     {

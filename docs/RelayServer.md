@@ -106,6 +106,20 @@ dotnet publish src/RefractorForge.Server -c Release -r win-x64 --self-contained 
 Each editor then joins `<server ip>:7777` with the password. Stopping the service (`systemctl stop`) flushes the
 session first; `systemctl restart` after an update resumes it from `/var/lib/refractorforge/session`.
 
+## Moderation (optional)
+
+Set `RF_ADMIN_KEY` in the relay's environment (the unit's `Environment=RF_ADMIN_KEY=` line; never an argument) and
+whoever enters that key in the editor under **Collab > Admin...** can:
+
+- **Kick** someone: they are disconnected and may come back.
+- **Ban** someone: their address is refused until an admin lifts the ban or the relay restarts.
+- **Restrict** someone from lighting and lightmaps, terrain and painting, objects and gameplay, or level files and map
+  upload. The relay drops a restricted edit before it reaches the map or anyone else. A restriction is remembered for
+  that name and address until the relay restarts, so reconnecting does not clear it.
+
+Without `RF_ADMIN_KEY` there is no moderation at all and everyone has full permissions. Names are chosen by each user;
+the address is what a ban holds. The key, like the password, crosses the network unencrypted - choose a long random one.
+
 ## Recovering a session
 
 The state folder holds the maps and `.txt` op files, plus `_backups/<timestamp>/` snapshots, as many as

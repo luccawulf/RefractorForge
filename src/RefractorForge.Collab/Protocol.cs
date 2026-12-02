@@ -30,6 +30,8 @@ public enum MsgType
     // Working on a map at different times: the map's version, its history, the ground it started from, and the
     // level files it carries. See the factories under "Working at different times".
     Version, History, Changes, Baseline, BaselineData, BaselineFail, FileInfo, FileGet, FileData,
+    // Moderation: an admin key set on the relay, kick / ban / restrict. See the factories under "Moderation".
+    Admin, AdminOk, AdminNo, Kick, Ban, Unban, Restrict, Perms, Denied, ModList, ModUser, ModBan, ModEnd,
 }
 
 public readonly struct Message
@@ -76,6 +78,33 @@ public readonly struct Message
     /// trailing payload (so it may contain spaces). A wrong/absent password gets an Error + disconnect.</summary>
     public static Message Auth(string password)
         => new() { Type = MsgType.Auth, Args = Array.Empty<string>(), Payload = password };
+
+    // ---------------------------------------------------------------------------------------------------
+    // Moderation. A relay started with RF_ADMIN_KEY lets whoever presents that key (ADMIN) kick, ban (by address)
+    // and restrict others; the relay itself enforces it. A refused key is ADMINNO, never ERROR - an editor treats
+    // ERROR as a dropped connection. Categories travel as "-" or a comma list (RestrictionText). Older editors and
+    // relays do not know these lines and ignore them.
+
+    private static Message M(MsgType t, string payload = "", params string[] args) => new() { Type = t, Args = args, Payload = payload };
+    /// <summary>Client -> relay: claim admin with the key (the payload, so it may contain spaces).</summary>
+    public static Message Admin(string key) => M(MsgType.Admin, key);
+    public static Message AdminOk() => M(MsgType.AdminOk);
+    /// <summary>Relay -> client: the ADMIN, KICK, BAN, UNBAN or RESTRICT was refused, and why.</summary>
+    public static Message AdminNo(string reason) => M(MsgType.AdminNo, reason);
+    public static Message Kick(string clientId) => M(MsgType.Kick, "", clientId);
+    public static Message Ban(string clientId) => M(MsgType.Ban, "", clientId);
+    public static Message Unban(string address) => M(MsgType.Unban, "", address);
+    public static Message Restrict(string clientId, string categories) => M(MsgType.Restrict, "", clientId, categories);
+    /// <summary>Relay -> everyone: what this client may not do ("-" = nothing restricted).</summary>
+    public static Message Perms(string clientId, string categories) => M(MsgType.Perms, "", clientId, categories);
+    /// <summary>Relay -> the sender: that edit was refused because an admin restricted its category.</summary>
+    public static Message Denied(string category, string verb) => M(MsgType.Denied, "", category, verb);
+    /// <summary>Relay -> admins: everyone connected and every banned address, MODLIST .. MODEND.</summary>
+    public static Message ModList() => M(MsgType.ModList);
+    public static Message ModUser(string clientId, string address, string map, string categories, bool admin, string name)
+        => M(MsgType.ModUser, name, clientId, address, map, categories, admin ? "1" : "0");
+    public static Message ModBan(string address) => M(MsgType.ModBan, "", address);
+    public static Message ModEnd() => M(MsgType.ModEnd);
 
     // ---------------------------------------------------------------------------------------------------
     // The base level archive.
@@ -266,6 +295,19 @@ public readonly struct Message
             MsgType.Error     => $"ERROR {Payload}",
             MsgType.SeedRequest => "SEEDREQ",
             MsgType.Auth      => $"AUTH {Payload}",
+            MsgType.Admin     => $"ADMIN {Payload}",
+            MsgType.AdminOk   => "ADMINOK",
+            MsgType.AdminNo   => $"ADMINNO {Payload}",
+            MsgType.Kick      => $"KICK {Args[0]}",
+            MsgType.Ban       => $"BAN {Args[0]}",
+            MsgType.Unban     => $"UNBAN {Args[0]}",
+            MsgType.Restrict  => $"RESTRICT {Args[0]} {Args[1]}",
+            MsgType.Perms     => $"PERMS {Args[0]} {Args[1]}",
+            MsgType.Denied    => $"DENIED {Args[0]} {Args[1]}",
+            MsgType.ModList   => "MODLIST",
+            MsgType.ModUser   => $"MODUSER {Args[0]} {Args[1]} {Args[2]} {Args[3]} {Args[4]} {Payload}",
+            MsgType.ModBan    => $"MODBAN {Args[0]}",
+            MsgType.ModEnd    => "MODEND",
             MsgType.Base      => $"BASE {Args[0]} {Args[1]} {Args[2]}",
             MsgType.BaseOk    => $"BASEOK {Args[0]}",
             MsgType.BaseDiff  => $"BASEDIFF {Args[0]} {Args[1]} {Args[2]} {Args[3]}",
@@ -330,6 +372,23 @@ public readonly struct Message
             case "ERROR":  return Error(rest);
             case "SEEDREQ": return SeedRequest();
             case "AUTH":   return Auth(rest);
+            case "ADMIN":    return Admin(rest);
+            case "ADMINOK":  return AdminOk();
+            case "ADMINNO":  return AdminNo(rest);
+            case "KICK":     return Kick(rest.Trim());
+            case "BAN":      return Ban(rest.Trim());
+            case "UNBAN":    return Unban(rest.Trim());
+            case "RESTRICT": { var p = rest.Split(' ', 2); return Restrict(p[0], p.Length > 1 ? p[1].Trim() : "-"); }
+            case "PERMS":    { var p = rest.Split(' ', 2); return Perms(p[0], p.Length > 1 ? p[1].Trim() : "-"); }
+            case "DENIED":   { var p = rest.Split(' ', 2); return Denied(p[0], p.Length > 1 ? p[1].Trim() : ""); }
+            case "MODLIST":  return ModList();
+            case "MODUSER":
+            {
+                var p = rest.Split(' ', 6);
+                return ModUser(p[0], p[1], p[2], p[3], p[4] == "1", p.Length > 5 ? p[5] : p[0]);
+            }
+            case "MODBAN":   return ModBan(rest.Trim());
+            case "MODEND":   return ModEnd();
             case "BASE":
             {
                 var p = rest.Split(' ', 3);

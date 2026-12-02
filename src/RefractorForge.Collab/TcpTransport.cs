@@ -16,17 +16,21 @@ public sealed class TcpRelayHost
     private readonly TcpListener _listener;
     private volatile bool _running;
 
-    public TcpRelayHost(RelayServer server, IPAddress addr, int port)
+    private readonly Moderation? _mod;          // relay-wide kick / ban / restrict; null = none (an editor hosting)
+
+    public TcpRelayHost(RelayServer server, IPAddress addr, int port, Moderation? moderation = null)
     {
         _server = server;
+        _mod = moderation;
         _listener = new TcpListener(addr, port);
     }
 
     /// <summary>A relay hosting a directory of maps. A connecting client is sent the list and stays in the
     /// lobby - registered nowhere, holding no document - until it picks one.</summary>
-    public TcpRelayHost(MapLibrary maps, IPAddress addr, int port)
+    public TcpRelayHost(MapLibrary maps, IPAddress addr, int port, Moderation? moderation = null)
     {
         _maps = maps;
+        _mod = moderation;
         _listener = new TcpListener(addr, port);
     }
 
@@ -70,6 +74,7 @@ public sealed class TcpRelayHost
         catch (Exception e)
         {
             if (att.Server is not null) att.Server.DisconnectIf(att.ClientId!, att.Endpoint!);
+            if (att.Endpoint is not null) _mod?.Disconnected(att.Endpoint);
             try { sock.Close(); } catch { }
             // A reset is the network, not a fault - logging each one would fill the journal with scanners.
             if (e is not (IOException or SocketException or ObjectDisposedException))
@@ -83,6 +88,15 @@ public sealed class TcpRelayHost
         public RelayServer? Server;
         public string? ClientId;
         public SocketEndpoint? Endpoint;
+        public string Address = "?";
+    }
+
+    /// <summary>Moderation's say on one inbound line from <paramref name="ep"/>: true = pass it to the map (see
+    /// <see cref="Moderation.Screen"/>). <paramref name="close"/>: end this connection.</summary>
+    private bool Screen(IClientEndpoint ep, string line, out bool close)
+    {
+        close = false;
+        return _mod is null || _mod.Screen(ep, line, out close);
     }
 
     private void Converse(TcpClient sock, Attachment att)
@@ -90,6 +104,17 @@ public sealed class TcpRelayHost
         using var stream = sock.GetStream();
         var reader = new StreamReader(stream, Encoding.UTF8);
         var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+
+        // A banned address is turned away before it can log in. The address is the one handle a ban has: names are
+        // whatever the editor says.
+        var remote = (sock.Client.RemoteEndPoint as IPEndPoint)?.Address;
+        string address = remote is null ? "?" : (remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote).ToString();
+        att.Address = address;
+        if (_mod is not null && _mod.IsBanned(address))
+        {
+            try { writer.WriteLine(Message.Error("You are banned from this server.").Encode()); } catch { }
+            sock.Close(); return;
+        }
 
         // Optional auth gate: a password-protected relay requires a valid AUTH line before anything else. The
         // password is the relay's, not a map's, so it is checked before the client learns what maps exist.
@@ -142,6 +167,12 @@ public sealed class TcpRelayHost
                     ep.Deliver(Message.Error($"'{pm.Args[0]}' is not a usable map name (letters, digits, - _ . only)").Encode());
             }
             server = room.Relay;
+            // A socket opened before its address was banned is turned away here, before it is given anything.
+            if (_mod is not null && _mod.IsBanned(address))
+            {
+                ep.Deliver(Message.Error("You are banned from this server.").Encode());
+                sock.Close(); return;
+            }
             ep.Deliver(Message.MapOk(room.Name).Encode());
 
             // THE GATE. The client is attached now, so it can download an archive it does not have, but the
@@ -151,12 +182,19 @@ public sealed class TcpRelayHost
             server.Attach(ep);
             att.Server = server; att.ClientId = clientId; att.Endpoint = ep;
             server.OnLine(clientId, first);          // presence, so others see them in the lobby
+            if (_mod is not null && !_mod.Connected(clientId, join.Args[1], address, room.Name, server, ep))
+            { server.DisconnectIf(clientId, ep); sock.Close(); return; }     // banned since this socket opened
 
             bool cleared = false;
             while (!cleared)
             {
                 string? l = reader.ReadLine();
-                if (l is null) { server.DisconnectIf(clientId, ep); sock.Close(); return; }
+                if (l is null) { server.DisconnectIf(clientId, ep); _mod?.Disconnected(ep); sock.Close(); return; }
+                if (!Screen(ep, l, out bool closeNow))
+                {
+                    if (closeNow) { server.DisconnectIf(clientId, ep); _mod?.Disconnected(ep); sock.Close(); return; }
+                    continue;
+                }
                 Message bm;
                 try { bm = Message.Decode(l); } catch { continue; }
                 if (bm.Type != MsgType.Base)
@@ -181,18 +219,24 @@ public sealed class TcpRelayHost
             att.Server = server; att.ClientId = clientId; att.Endpoint = ep;   // before: Register attaches, then streams
             server.Register(ep);           // single-map relay: unchanged, streams initial state to this socket
             server.OnLine(clientId, first); // process the JOIN (presence)
+            if (_mod is not null && !_mod.Connected(clientId, join.Args[1], address, "-", server, ep))
+            { server.DisconnectIf(clientId, ep); sock.Close(); return; }     // banned since this socket opened
         }
 
         try
         {
             string? line;
             while ((line = reader.ReadLine()) != null)
-                server.OnLine(clientId, line);
+            {
+                if (Screen(ep, line, out bool closeNow)) server.OnLine(clientId, line);
+                else if (closeNow) break;
+            }
         }
         catch { /* socket dropped */ }
         finally
         {
             server.DisconnectIf(clientId, ep);   // no-op if this id already reconnected on a fresh socket
+            _mod?.Disconnected(ep);
             try { sock.Close(); } catch { }
         }
     }
