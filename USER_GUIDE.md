@@ -875,7 +875,7 @@ tick **Playable** to seed Conquest flags, spawns and kits. **Create** restarts t
 - **Save** (Ctrl+S) — **writes the level itself.** A folder level goes back to its folder; a level opened from
   a `.rfa` is written back into *that* `.rfa`. The archive is replaced through a temp file and every entry of the
   result is decoded again before the save reports success, and **File ▸ Auto-backup on save** keeps a timestamped
-  copy under `%AppData%\RefractorForge\Backups` first. Both are flushed to the disk before the map is replaced, so
+  copy under `%AppData%\RefractorForge\Backups` first (the newest 3 of each map are kept, older ones are deleted). Both are flushed to the disk before the map is replaced, so
   a PC that goes down moments after a save can no longer leave the level with its data missing.
   - One thing to watch: a `<Level>_NNN.rfa` sitting beside your map is mounted *over* it by the engine, so its
     copy of a file wins over what you just saved. Save names any it finds in the log — delete or rename them and
@@ -924,7 +924,37 @@ from the files on disk — so the dialog offers **Save first**. Details: `docs/L
 ## 11. Collaboration (Collab menu)
 
 Host or join a live session to edit the same map with others in real time. Edits broadcast to all
-peers; connected peers are listed with a "jump to" link to their camera. **Collab ▸ Disconnect** ends it.
+peers; connected peers are listed with a "jump to" link that puts you just behind them, looking their way.
+**Collab ▸ Disconnect** ends it.
+
+### Who is where, and what they just changed
+
+Each person keeps one colour for as long as they are connected.
+
+- **Close by** they are a small camera with a see-through cone along the way they are looking. The cone is a fixed
+  shape: their real field of view is not sent.
+- **Far away** they become a badge with their initials, a notch for the way they face and a dashed line to the ground.
+- **Out of view** an arrow at the edge of the viewport points to them.
+- **What they have selected** is framed by brackets in their colour.
+- **On the mini-map** they have the same marker as you, in their colour; hover it for the name.
+- **Collab ▸ Change notifications** (on by default) shows a line at the bottom left when someone else changes the map
+  ("sam moved 3 objects"). Click a line that has a place to fly there. While your copy is not in step with the
+  server's map the line says so: the change is not in your copy yet.
+
+### Moderating a central server (Collab ▸ Admin…)
+
+Off unless the server was started with an admin key (`RF_ADMIN_KEY`, see `docs/RelayServer.md`); without one everybody
+has full permissions. Enter the key in **Collab ▸ Admin…** and you can:
+
+- **Kick** someone: they may come back.
+- **Ban** someone: their address is refused until you lift the ban or the server restarts. Names are chosen by each
+  user, so the address is what counts. You cannot ban somebody who shares your own address.
+- **Restrict** someone from lighting and lightmaps, terrain and painting, objects and gameplay, or level files and map
+  upload. The server refuses the restricted edits, whatever editor they use, and remembers the restriction for that
+  name and address until it restarts. They see a banner saying what is restricted.
+
+The key is typed each time and not saved. Like the password it crosses the network unencrypted, so make it long and
+random. If the connection dropped and came back, disconnect and connect again before using the panel.
 
 ### Working on one map at different times (central server, Map sync)
 
@@ -962,6 +992,24 @@ where. Your map stays one packed `.rfa` the whole time.
   and the record — so whoever opens it is already in step.
 - The server needs to be the version that shipped with this editor: an older one still works live, but cannot
   say what changed while you were away, so every difference is shown as a choice.
+
+---
+
+### Object texture detail (Environment ▸ Performance)
+
+**Auto**, the default, picks the largest object texture from the RAM fitted in the PC: 8 GB or less 512, up to 16 GB
+1024, more than that the map's own. The list shows what it picked; choosing a size yourself turns Auto off. It applies
+the next time a level is loaded and changes nothing on disk.
+
+### Updates (Help menu)
+
+- **Help ▸ Check for updates on start** is off by default. While it is off the editor never asks by itself.
+- **Help ▸ Check for updates now** asks once.
+
+If there is a newer release you can download it, then **Restart to update**. Only a release signed with the
+RefractorForge release key is accepted. Your settings and any files of your own in the editor's folder stay, and the
+version you had is kept in `_previous`. Put the editor somewhere you can write to: an install under `Program Files`
+cannot update itself.
 
 ---
 
