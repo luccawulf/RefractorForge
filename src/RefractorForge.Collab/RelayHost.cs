@@ -341,7 +341,15 @@ public static class RelayHost
             var dest = Path.Combine(backupsRoot, stamp);
             Directory.CreateDirectory(dest);
             foreach (var f in Directory.EnumerateFiles(dir))   // top-level state files only (not _backups/)
-                File.Copy(f, Path.Combine(dest, Path.GetFileName(f)), overwrite: true);
+            {
+                // Not an archive: a map's folder holds current.rfa, rebuilt from the base and the session for each
+                // download (and .building while it is written). It is as big as the level - 826 MB for al_vietnas -
+                // so one in every backup would fill the disk, and it can always be built again from what is kept.
+                string n = Path.GetFileName(f);
+                if (n.EndsWith(".rfa", StringComparison.OrdinalIgnoreCase) ||
+                    n.EndsWith(".building", StringComparison.OrdinalIgnoreCase)) continue;
+                File.Copy(f, Path.Combine(dest, n), overwrite: true);
+            }
             var all = Directory.EnumerateDirectories(backupsRoot).OrderBy(x => x, StringComparer.Ordinal).ToList();
             for (int i = 0; i < all.Count - Math.Max(1, keep); i++) { try { Directory.Delete(all[i], true); } catch { } all[i] = null!; }
             all.RemoveAll(x => x is null);

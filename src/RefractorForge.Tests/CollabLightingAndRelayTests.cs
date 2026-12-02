@@ -225,6 +225,28 @@ public class CollabLightingAndRelayTests
     }
 
     [Fact]
+    public void Backups_leave_out_the_rebuilt_download_archive()
+    {
+        // A map's folder also holds current.rfa, the archive rebuilt for each download (and current.rfa.building while
+        // it is being written). It is derived - base plus session - and as big as the level: for al_vietnas 826 MB, so
+        // copying it into every 15-minute backup would fill the relay's disk. The session files are the backup.
+        string dir = Path.Combine(Path.GetTempPath(), "rf_backup_rfa_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "StaticObjects.con"), "rem state");
+            File.WriteAllBytes(Path.Combine(dir, "current.rfa"), new byte[1024]);
+            File.WriteAllBytes(Path.Combine(dir, "current.rfa.building"), new byte[1024]);
+
+            RelayHost.BackupState(dir, keep: 3);
+
+            var snap = Directory.EnumerateDirectories(Path.Combine(dir, "_backups")).Single();
+            Assert.Equal(new[] { "StaticObjects.con" }, Directory.EnumerateFiles(snap).Select(Path.GetFileName));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
+    }
+
+    [Fact]
     public void The_editors_old_relay_form_still_parses()
     {
         // RefractorForge.exe --relay 7800 D:\Levels\Hue --save C:\state --pass hunter2  - what the docs have said.
