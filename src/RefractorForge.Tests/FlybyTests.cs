@@ -12,8 +12,9 @@ namespace RefractorForge.Tests;
 public class FlybyTests
 {
     // A MiG21 as BfVietnam builds it: the engine a child of the root, the body wing two bundles down, with a rudder and
-    // a tail flap beside it, and physics in a later "active" block.
-    private const string Jet = """
+    // a tail flap beside it, and physics in a later "active" block. Normalised to LF: a raw literal takes the source
+    // file's line endings, and a Windows checkout turns them into CRLF, where the tests' "...\n" edits find nothing.
+    private static readonly string Jet = """
         ObjectTemplate.create PlayerControlObject Jet
         ObjectTemplate.networkableInfo Jet_body_info
         ObjectTemplate.addTemplate lodJet
@@ -52,7 +53,7 @@ public class FlybyTests
         ObjectTemplate.differential 6.6
         ObjectTemplate.active Jet
         ObjectTemplate.mass 2500
-        """;
+        """.Replace("\r\n", "\n");
 
     // A Huey: collective, pitch and tail engines straight under the root.
     private const string Heli = """
