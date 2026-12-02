@@ -43,6 +43,42 @@ public class MarkerMeshTests
     }
 
     [Fact]
+    public void The_peer_camera_winds_outward()
+    {
+        // Body 1.0 x 0.7 x 0.85 (x6 = 3.57) plus an octagonal lens r 0.22, 0.3 deep (x6 = 0.246).
+        var (v, i) = MarkerMeshes.PeerCamera();
+        Assert.True(v.Length > 0 && i.Length % 3 == 0);
+        Assert.All(i, k => Assert.True(k < v.Length / 8));
+        double vol6 = MarkerMeshes.SignedVolume6(v, i);
+        Assert.True(vol6 > 3.7 && vol6 < 3.95, $"expected the camera's volume x6 near 3.82, got {vol6:0.0000}");
+    }
+
+    [Fact]
+    public void The_peer_camera_looks_down_plus_z_through_its_lens()
+    {
+        // The viewer turns this by the peer's heading and pitch on the assumption that +Z is where they look, and
+        // the view cone starts at the lens - so the lens must be the +Z extreme, narrow and on the axis.
+        var (v, idx) = MarkerMeshes.PeerCamera();
+        float maxZ = float.MinValue, maxAbsX = 0f, maxAbsY = 0f;
+        for (int k = 0; k < v.Length; k += 8)
+        { maxZ = MathF.Max(maxZ, v[k + 2]); maxAbsX = MathF.Max(maxAbsX, MathF.Abs(v[k])); maxAbsY = MathF.Max(maxAbsY, MathF.Abs(v[k + 1])); }
+        Assert.InRange(maxZ, 0.5f, 0.6f);
+        for (int k = 0; k < v.Length; k += 8)
+            if (v[k + 2] > maxZ - 1e-4f) Assert.True(MathF.Sqrt(v[k] * v[k] + v[k + 1] * v[k + 1]) < 0.25f, "the front face is the lens, on the axis");
+        Assert.True(maxAbsX <= 0.6f && maxAbsX > maxAbsY, "a camera body is wider than it is tall");
+
+        Vector3 P(uint q) => new(v[q * 8], v[q * 8 + 1], v[q * 8 + 2]);
+        Vector3 N(uint q) => new(v[q * 8 + 3], v[q * 8 + 4], v[q * 8 + 5]);
+        for (int t = 0; t + 2 < idx.Length; t += 3)
+        {
+            var geo = Vector3.Cross(P(idx[t + 1]) - P(idx[t]), P(idx[t + 2]) - P(idx[t]));
+            if (geo.LengthSquared() < 1e-12f) continue;
+            Assert.True(Vector3.Dot(Vector3.Normalize(geo), Vector3.Normalize(N(idx[t]) + N(idx[t + 1]) + N(idx[t + 2]))) > 0.5f,
+                        $"camera triangle {t / 3} winds against its own normal");
+        }
+    }
+
+    [Fact]
     public void The_note_is_upright_and_about_two_units_tall()
     {
         // The viewer scales this by distance and stands it on the sound's position, so its proportions decide how

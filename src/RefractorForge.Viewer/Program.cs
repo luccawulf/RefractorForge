@@ -69,6 +69,14 @@ AppDomain.CurrentDomain.UnhandledException += (_, e) =>
     catch { }
 };
 
+// The updater's entry points run before anything else, with no window: installing a staged release (started by the
+// running editor's "Restart to update") and the release author's key / signing tools (tools/publish-update.ps1).
+if (args.Length >= 1 && args[0] is "--apply-update" or "--update-keygen" or "--update-sign")
+{
+    if (args[0] != "--apply-update") ConsoleLog.AttachParentConsole();
+    Environment.Exit(RefractorForge.Viewer.Updater.UpdateCli.Run(args));
+}
+
 // Headless relay (WinExe has no console): re-attach the launching terminal's console so its output/input work.
 if (args.Length >= 1 && args[0] == "--relay") ConsoleLog.AttachParentConsole();
 try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
@@ -228,6 +236,11 @@ void main(){ gl_Position = uMVP * vec4(aPos,1.0); gl_PointSize = uSize; }";
 const string MarkerFrag = @"#version 330 core
 uniform vec3 uColor; out vec4 frag;
 void main(){ frag = vec4(uColor,1.0); }";
+
+// A collaborator's see-through view cone: the marker shader with an alpha, drawn blended after the scene.
+const string ConeFrag = @"#version 330 core
+uniform vec3 uColor; uniform float uAlpha; out vec4 frag;
+void main(){ frag = vec4(uColor,uAlpha); }";
 
 // Collision wireframe: like the marker line shader but distance-faded so it only draws as far as the user can
 // see - it dissolves across the fog band (uFogStart..uFogEnd) instead of rendering into / beyond the fog.
@@ -1688,6 +1701,9 @@ Texture2D? rlLitGround = null;
 RefractorForge.Render.DaylightModel? rlDay = null;
 RefractorForge.Render.DaylightModel.Fitted? rlFit = null;
 string? shotPath = Array.IndexOf(args, "--shot") is int si and >= 0 && si + 1 < args.Length ? args[si + 1] : null; int shotFrames = 0; bool shotBakeDone = false;   // --shot with --bake-rl-objects waits for the bake
+// --shot-frames N: take the --shot that many frames after the editor settles (default 240, ~4 s) - longer when a
+// scripted collaborator has to connect first.
+int shotAt = Array.IndexOf(args, "--shot-frames") is int sfi and >= 0 && sfi + 1 < args.Length && int.TryParse(args[sfi + 1], out int sfn) ? sfn : 240;
 LightingState? lightingAsOpened = null;      // what "Reset lighting" goes back to
 bool lightingOpenLamps = false;             // the Lighting window opens with its Lamps section unfolded (the old Night Lighting entries)
 bool gameColoursByHand = false;            // the Init.con colours were edited by hand since the last traced bake
@@ -2288,6 +2304,25 @@ bool rejoinTried = false;   // the new-map name in the picker; declared here, no
 string collabError = "";
 double collabPresenceTimer = 0;                        // throttles presence broadcasts
 Vector3[] peerColors = { new(0.95f, 0.45f, 0.25f), new(0.35f, 0.80f, 0.45f), new(0.45f, 0.60f, 1f), new(0.95f, 0.80f, 0.30f), new(0.85f, 0.45f, 0.85f) };
+var peerSlots = new PeerVisuals.ColorSlots();              // each collaborator keeps one colour while connected (PeerCol)
+var peerBadge = new Dictionary<string, bool>();            // per collaborator: drawn as the far badge (decided by the overlay)
+var changeFeed = new ChangeFeed();                         // the bottom-left "who changed what" lines
+// Moderation (Collab > Admin...): what this editor's user may not do on the server, and the admin panel's state.
+// All of it belongs to one session and is reset when the session changes (ModSync).
+object? modFor = null;
+var myRestrictions = RefractorForge.Collab.Restriction.None;
+bool adminUnlocked = false, showAdmin = false, suppressBroadcast = false;
+string adminKeyInput = "", adminMessage = "";
+var adminRoster = new List<(string Id, string Address, string Map, RefractorForge.Collab.Restriction R, bool Admin, string Name)>();
+var adminBans = new List<string>();
+List<(string Id, string Address, string Map, RefractorForge.Collab.Restriction R, bool Admin, string Name)>? adminRosterBuilding = null;
+List<string>? adminBansBuilding = null;
+int restrictedUndo = 0;                                    // restricted local edits to take back next frame, unsent
+// The updater (Help menu). --update-url points it at another feed for testing; the signature check is the same.
+var updateFlow = new RefractorForge.Viewer.Updater.UpdateFlow(
+    Array.IndexOf(args, "--update-url") is int uui and >= 0 && uui + 1 < args.Length ? args[uui + 1] : RefractorForge.Viewer.Updater.UpdateClient.DefaultFeed);
+uint peerCamVao = 0; int peerCamCount = 0;                 // the camera a collaborator is drawn as, up close
+uint coneProg = 0, coneVao = 0, coneVbo = 0; int uConeMvp = -1, uConeColor = -1, uConeAlpha = -1;   // their view cone
 // inspector edit buffers + drag-start snapshots (for correct, single undo entry per drag)
 Vector3 insPos = default, insRot = default; float insScale = 1f;
 Vec3 dragFromV3 = default; float dragFromScale = 1f;
@@ -2475,6 +2510,20 @@ window.Render += dt =>
                 cam.Yaw = MathF.Atan2(f.X, f.Z); cam.Pitch = MathF.Asin(f.Y);
             }       // test: open the Lighting window without a click
             if (args.Contains("--traced")) { Console.WriteLine("--traced: switching the traced view on."); SetTracedView(true); Console.WriteLine($"--traced: traced view {(tracedView ? "ON" : "off")}."); }
+            // test: --collab-join host:port name - join a relay at startup, as the Collaborate dialog's LAN join does
+            // (password from RF_PASS). For checking collaboration drawing with a scripted peer and --shot.
+            if (Array.IndexOf(args, "--collab-join") is int cj and >= 0 && cj + 2 < args.Length && so is not null)
+            {
+                var hp = args[cj + 1].Split(':');
+                collab = CollabSession.StartJoin(hp[0], int.Parse(hp[1], System.Globalization.CultureInfo.InvariantCulture), args[cj + 2],
+                                                 Environment.GetEnvironmentVariable("RF_PASS"));
+                collab.AnnounceBase(OpenLevelArchive());
+                Console.WriteLine("--collab-join: " + collab.Status);
+                // test: --admin-unlock presents RF_ADMIN_KEY from the environment and opens the Admin panel.
+                if (args.Contains("--admin-unlock") && Environment.GetEnvironmentVariable("RF_ADMIN_KEY") is { Length: > 0 } tak)
+                { collab.SendModeration(Message.Admin(tak)); showAdmin = true; }
+            }
+            UpdateStartup();
         }
     }
     catch (Exception ex)
@@ -2578,8 +2627,15 @@ void OnLoad()
         Console.WriteLine($"GPU: {GlStr(StringName.Renderer)}  |  {GlStr(StringName.Vendor)}  |  GL {GlStr(StringName.Version)}  |  max texture {maxTex[0]}px");
     }
 
-    // Object texture ceiling, from preferences (0 = the map's own resolution).
-    GlObjects.MaxObjectTexture = AppPrefs.ObjectTextureCap;
+    // Object texture ceiling, from preferences (0 = the map's own resolution). On Auto it follows the RAM fitted in
+    // this PC; the log says which, so "why are my textures soft" is answered without opening the panel.
+    {
+        long ramB = TextureDetailAuto.InstalledRamBytes();
+        GlObjects.MaxObjectTexture = AppPrefs.EffectiveObjectTextureCap(ramB);
+        Console.WriteLine(AppPrefs.ObjectTextureAuto
+            ? $"Object texture detail: Auto ({ramB >> 30} GB RAM) -> {TextureDetailAuto.Label(GlObjects.MaxObjectTexture)}"
+            : $"Object texture detail: set by hand -> {TextureDetailAuto.Label(GlObjects.MaxObjectTexture)}");
+    }
     SetAppIcon();
     input = window.CreateInput();
     kb = input.Keyboards.Count > 0 ? input.Keyboards[0] : null;
@@ -3603,6 +3659,16 @@ void OnLoad()
     terrainProg = BuildProgram(TerrainVert, TerrainFrag);
     markerProg = BuildProgram(MarkerVert, MarkerFrag);
     collisionProg = BuildProgram(CollisionVert, CollisionFrag);
+    coneProg = BuildProgram(MarkerVert, ConeFrag);
+    uConeMvp = gl.GetUniformLocation(coneProg, "uMVP");
+    uConeColor = gl.GetUniformLocation(coneProg, "uColor");
+    uConeAlpha = gl.GetUniformLocation(coneProg, "uAlpha");
+    coneVao = gl.GenVertexArray();
+    gl.BindVertexArray(coneVao);
+    coneVbo = gl.GenBuffer();
+    gl.BindBuffer(BufferTargetARB.ArrayBuffer, coneVbo);
+    unsafe { gl.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, 3 * (uint)sizeof(float), (void*)0); }
+    gl.EnableVertexAttribArray(0);
     uCMvp = gl.GetUniformLocation(collisionProg, "uMVP");
     uCCam = gl.GetUniformLocation(collisionProg, "uCamPos");
     uCColor = gl.GetUniformLocation(collisionProg, "uColor");
@@ -3815,6 +3881,13 @@ void OnLoad()
         indicatorCount = diaFaces.Length;
     }
 
+    // The camera another collaborator is drawn as up close (Render/MarkerMeshes, winding checked headlessly).
+    {
+        var (cv, cf) = RefractorForge.Render.MarkerMeshes.PeerCamera();
+        peerCamVao = MakeMesh(cv, cf, out _);
+        peerCamCount = cf.Length;
+    }
+
     // A 3D MUSIC NOTE for sound areas. A sound is the one placed thing with nothing to look at - an AreaObject is
     // a pure trigger volume, no geometry by design - so its marker IS the object as far as the editor is concerned,
     // and wearing the same amber "mesh not found" diamond as a genuinely broken template says the wrong thing.
@@ -3987,6 +4060,13 @@ void OnLoad()
 
 void OnUpdate(double dt)
 {
+    // Restricted local edits, taken back outside the history's own callback and without broadcasting the undo.
+    if (restrictedUndo > 0)
+    {
+        int n = restrictedUndo; restrictedUndo = 0;
+        suppressBroadcast = true;
+        try { for (int i = 0; i < n; i++) DoUndo(); } finally { suppressBroadcast = false; }
+    }
     if (pendingRemoteBake is { } rb) { pendingRemoteBake = null; RunRemoteBake(rb); }
     BroadcastLightRigIfChanged();
     if (playSounds && soundPlayback is not null) soundPlayback.Update(cam.Position, PlacedSounds(), dt);   // placed-sound preview (no-op when off)
@@ -6447,7 +6527,8 @@ void DoTestLevel()
 // Auto-backup: before a save overwrites the level, copy the editable level files (or the whole .rfa) to a
 // timestamped folder under %APPDATA%\RefractorForge\Backups. CRITICAL: backups must NOT live inside the game's
 // levels folder -- the game would try to mount the Backups dir as a level and fail to start. Folder levels skip
-// bulky textures (.dds). Best-effort; a backup failure never blocks the save.
+// bulky textures (.dds). Best-effort; a backup failure never blocks the save. Only the newest three of each map
+// are kept (BackupRetention).
 void AutoBackup()
 {
     if (!autoBackup || string.IsNullOrEmpty(levelDir)) return;
@@ -6455,6 +6536,9 @@ void AutoBackup()
     {
         string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
         string backupRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RefractorForge", "Backups");
+        // Make room FIRST: keep the newest three of each map (this one two, so the copy about to be made is the third).
+        // Pruned after the copy, a disk the old copies had filled failed the copy and never reached the prune.
+        PruneBackups(backupRoot, LevelArchive.IsRfa(levelDir) ? Path.GetFileName(levelDir) : new DirectoryInfo(levelDir.TrimEnd('\\', '/')).Name);
         if (LevelArchive.IsRfa(levelDir))
         {
             Directory.CreateDirectory(backupRoot);
@@ -6481,6 +6565,21 @@ void AutoBackup()
         }
     }
     catch (Exception ex) { Console.WriteLine($"Auto-backup skipped: {ex.Message}"); }
+}
+
+// Trim %APPDATA%\RefractorForge\Backups to the newest three of each map (BackupRetention). Nothing used to remove
+// these, and a whole .rfa per save adds up: one PC held 63 copies of al_vietnas, 34 GB.
+void PruneBackups(string backupRoot, string levelName)
+{
+    try
+    {
+        long before = Directory.Exists(backupRoot) ? new DirectoryInfo(backupRoot).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length) : 0;
+        var pruned = RefractorForge.Formats.BackupRetention.Prune(backupRoot, RefractorForge.Formats.BackupRetention.Keep, reserveFor: levelName);
+        if (pruned.Count == 0) return;
+        long after = new DirectoryInfo(backupRoot).EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+        Console.WriteLine($"Auto-backup: removed {pruned.Count} older backup(s), keeping the newest {RefractorForge.Formats.BackupRetention.Keep} of each map ({(before - after) / 1073741824.0:0.#} GB freed).");
+    }
+    catch (Exception ex) { Console.WriteLine($"Auto-backup: could not trim old backups: {ex.Message}"); }
 }
 
 // ---- Leaving with unsaved work ----------------------------------------------------------------------------------
@@ -8016,6 +8115,442 @@ void RebuildTerrain()
     gl.BindBuffer(BufferTargetARB.ArrayBuffer, terrainVbo);
     gl.BufferData<float>(BufferTargetARB.ArrayBuffer, v, BufferUsageARB.DynamicDraw);
     if (stroke is null) gridDirty = true;   // terrain settled (sculpt finish / undo / redo / new map) -> re-drape the grid
+}
+
+// The colour a collaborator keeps for as long as they are connected - their camera, label, minimap dot, brackets
+// and feed lines all ask here, so they always agree. (By position in the peer list, as before, everyone's colour
+// shifted whenever somebody left.)
+Vector3 PeerCol(string clientId) =>
+    peerColors[peerSlots.SlotFor(clientId, collab is null ? Array.Empty<string>() : collab.Peers.Keys, peerColors.Length)];
+
+uint PeerCol32(string clientId, float alpha = 1f)
+{
+    var c = PeerCol(clientId);
+    return ((uint)(Math.Clamp(alpha, 0f, 1f) * 255f) << 24) | ((uint)(c.Z * 255f) << 16) | ((uint)(c.Y * 255f) << 8) | (uint)(c.X * 255f);
+}
+
+// World size of a collaborator's camera marker: a constant size on screen between ~125 m and ~1.2 km, larger up
+// close, shrinking past that - which is where the overlay swaps in the badge.
+float PeerMarkerScale(Vector3 at) => Math.Clamp(Vector3.Distance(cam.Position, at) * 0.012f, 1.5f, 14f) * 2.2f;
+
+// A screen point for a world point, or null behind the camera. The projection spans the whole framebuffer.
+Vector2? ToScreen(Vector3 w)
+{
+    var c = Vector4.Transform(new Vector4(w, 1f), cam.ViewProjection);
+    if (c.W <= 1e-4f) return null;
+    var fbs = window.FramebufferSize;
+    return new Vector2((c.X / c.W * 0.5f + 0.5f) * fbs.X, (1f - (c.Y / c.W * 0.5f + 0.5f)) * fbs.Y);
+}
+
+// A collaborator's name on a dark rounded label outlined in their colour, in the 20 px title font: plain text at
+// the panel size was lost against bright terrain and sky. `centreBottom` = the label sits centred above that point;
+// otherwise its left edge sits on `at`, vertically centred.
+void NamePill(ImDrawListPtr dl, Vector2 at, bool centreBottom, string name, string clientId, float alpha = 1f)
+{
+    if (string.IsNullOrWhiteSpace(name)) name = "?";
+    float size = Theme.S(20f);
+    ImGui.PushFont(Theme.FontTitle);
+    var ts = ImGui.CalcTextSize(name) * (size / Theme.FontTitle.FontSize);
+    ImGui.PopFont();
+    var pad = new Vector2(Theme.S(10f), Theme.S(3f));
+    var box = ts + pad * 2f;
+    var p0 = centreBottom ? new Vector2(at.X - box.X * 0.5f, at.Y - box.Y) : new Vector2(at.X, at.Y - box.Y * 0.5f);
+    dl.AddRectFilled(p0, p0 + box, Theme.U(Theme.Bg0, 0.88f * alpha), box.Y * 0.5f);
+    dl.AddRect(p0, p0 + box, PeerCol32(clientId, alpha), box.Y * 0.5f, ImDrawFlags.None, Theme.S(1.5f));
+    dl.AddText(Theme.FontTitle, size, p0 + pad, PeerCol32(clientId, alpha), name);
+}
+
+void PeerOverlay(Vector2 vpMin, Vector2 vpMax)
+{
+    if (collab is null) return;
+    var dl = ImGui.GetBackgroundDrawList();   // over the 3D scene but UNDER all UI chrome (panels/minimap/modals)
+    var fbs = window.FramebufferSize;
+    var fbv = new Vector2(fbs.X, fbs.Y);
+    var vp = cam.ViewProjection;
+    float tanHalf = MathF.Tan(cam.FovY * 0.5f);
+    uint ink = Theme.U(Theme.Bg0);
+    foreach (var peer in collab.Peers.Values)
+    {
+        string id = peer.ClientId;
+        uint c32 = PeerCol32(id);
+        string ini = PeerVisuals.Initials(peer.Name);
+        var at = new Vector3(peer.Cursor.X, peer.Cursor.Y, peer.Cursor.Z);
+
+        // Their selection: corner brackets round the object's on-screen box, with a small name tag. Drawn whether or
+        // not the collaborator is in view - what they are working on is the useful part.
+        if (peer.SelectionId != "-" && so?.FindById(peer.SelectionId) is { } po)
+        {
+            (Vector2 Min, Vector2 Max)? box = null;
+            if (TemplateBoundsOf(po.Template) is { } tb)
+                box = PeerVisuals.ScreenBounds(RefractorForge.Render.LevelScene.MeshWorld(po),
+                    new Vector3(tb.Min.X, tb.Min.Y, tb.Min.Z), new Vector3(tb.Max.X, tb.Max.Y, tb.Max.Z), vp, fbv);
+            if (box is null && ToScreen(new Vector3(po.Position.X, po.Position.Y, po.Position.Z)) is { } pc)
+                box = (pc - new Vector2(Theme.S(12f)), pc + new Vector2(Theme.S(12f)));
+            if (box is { } bx)
+            {
+                var (lo, hi) = (bx.Min - new Vector2(Theme.S(4f)), bx.Max + new Vector2(Theme.S(4f)));
+                float arm = MathF.Min(Theme.S(16f), MathF.Min(hi.X - lo.X, hi.Y - lo.Y) * 0.35f);
+                float th = Theme.S(2.5f);
+                void Corner(Vector2 c, float sx, float sy)
+                { dl.AddLine(c, c + new Vector2(sx * arm, 0f), c32, th); dl.AddLine(c, c + new Vector2(0f, sy * arm), c32, th); }
+                Corner(lo, 1, 1); Corner(new Vector2(hi.X, lo.Y), -1, 1); Corner(hi, -1, -1); Corner(new Vector2(lo.X, hi.Y), 1, -1);
+                var tag = ImGui.CalcTextSize(peer.Name);
+                var t0 = new Vector2(lo.X, lo.Y - tag.Y - Theme.S(6f));
+                dl.AddRectFilled(t0, t0 + tag + new Vector2(Theme.S(10f), Theme.S(4f)), c32, Theme.S(4f));
+                dl.AddText(t0 + new Vector2(Theme.S(5f), Theme.S(2f)), ink, peer.Name);
+            }
+        }
+
+        var clip = Vector4.Transform(new Vector4(at, 1f), vp);
+        // Out of view: an arrow at the edge of the viewport pointing their way, with their initials.
+        if (PeerVisuals.EdgePoint(clip, fbv, vpMin, vpMax, Theme.S(30f), out var edge, out float ang))
+        {
+            var dir = new Vector2(MathF.Cos(ang), MathF.Sin(ang)); var side = new Vector2(-dir.Y, dir.X);
+            float r = Theme.S(13f);
+            dl.AddTriangleFilled(edge + dir * (r + Theme.S(11f)), edge + dir * (r - Theme.S(1f)) + side * Theme.S(8f),
+                                 edge + dir * (r - Theme.S(1f)) - side * Theme.S(8f), c32);
+            dl.AddCircleFilled(edge, r, c32);
+            dl.AddCircle(edge, r, Theme.U(Theme.Bg0, 0.8f), 0, Theme.S(1.5f));
+            var its = ImGui.CalcTextSize(ini);
+            dl.AddText(edge - its * 0.5f, ink, ini);
+            continue;
+        }
+
+        var p = new Vector2((clip.X / clip.W * 0.5f + 0.5f) * fbv.X, (1f - (clip.Y / clip.W * 0.5f + 0.5f)) * fbv.Y);
+        float s = PeerMarkerScale(at);
+        float perPx = fbv.Y / (2f * tanHalf * clip.W);                // screen pixels per metre at their distance
+        // The switch is judged at a 1000 px tall window, so it happens at the same distance whatever the window size.
+        bool badge = PeerVisuals.UseBadge(s * 1.0f * perPx * 1000f / MathF.Max(1f, fbv.Y),
+                                          peerBadge.TryGetValue(id, out bool wasBadge) && wasBadge);
+        peerBadge[id] = badge;
+        if (!badge)
+        {
+            // Up close the 3D camera is drawn by the scene pass; the label sits just above it.
+            NamePill(dl, p - new Vector2(0f, 0.45f * s * perPx + Theme.S(6f)), true, peer.Name, id);
+            continue;
+        }
+
+        // Far: a flat disc with their initials, a notch the way they face, and a dashed stalk to the ground under them.
+        float rad = Theme.S(15f);
+        if (terrainPick is not null && ToScreen(new Vector3(at.X, terrainPick.HeightAt(at.X, at.Z), at.Z)) is { } gp && gp.Y > p.Y + rad)
+        {
+            float len = gp.Y - (p.Y + rad);
+            for (float d0 = 0f; d0 < len; d0 += Theme.S(8f))
+                dl.AddLine(new Vector2(p.X, p.Y + rad + d0), new Vector2(p.X, p.Y + rad + MathF.Min(len, d0 + Theme.S(4f))), c32, Theme.S(1.5f));
+            dl.AddCircleFilled(gp, Theme.S(3f), c32);
+        }
+        float cpch = MathF.Cos(peer.Pitch);
+        var fwd = new Vector3(cpch * MathF.Sin(peer.Heading), MathF.Sin(peer.Pitch), cpch * MathF.Cos(peer.Heading));
+        if (ToScreen(at + fwd * s * 4f) is { } fp && Vector2.DistanceSquared(fp, p) > 1f)
+        {
+            var nd = Vector2.Normalize(fp - p); var ns = new Vector2(-nd.Y, nd.X);
+            dl.AddTriangleFilled(p + nd * (rad + Theme.S(9f)), p + nd * (rad - Theme.S(2f)) + ns * Theme.S(7f),
+                                 p + nd * (rad - Theme.S(2f)) - ns * Theme.S(7f), c32);
+        }
+        dl.AddCircleFilled(p, rad, c32);
+        dl.AddCircle(p, rad, Theme.U(Theme.Bg0, 0.8f), 0, Theme.S(1.5f));
+        ImGui.PushFont(Theme.FontSemibold);
+        var isz = ImGui.CalcTextSize(ini);
+        dl.AddText(Theme.FontSemibold, Theme.FontSemibold.FontSize, p - isz * 0.5f, ink, ini);
+        ImGui.PopFont();
+        NamePill(dl, p + new Vector2(rad + Theme.S(8f), 0f), false, peer.Name, id);
+    }
+}
+
+// The feed of what other collaborators just changed, bottom-left of the viewport (the toasts are bottom-centre).
+// Each line is its author's colour; one with a place flies the camera there when clicked.
+void ChangeFeedWindow(Vector2 vpMin, Vector2 vpMax)
+{
+    double now = Environment.TickCount64 / 1000.0;
+    var lines = changeFeed.Visible(now);
+    if (lines.Count == 0) return;
+    ImGui.SetNextWindowPos(new Vector2(vpMin.X + Theme.S(10f), vpMax.Y - Theme.S(10f)), ImGuiCond.Always, new Vector2(0f, 1f));
+    var flags = ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysAutoResize
+              | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoMove;
+    if (ImGui.Begin("##changefeed", flags))
+    {
+        var wdl = ImGui.GetWindowDrawList();
+        for (int li = 0; li < lines.Count; li++)
+        {
+            var e = lines[li];
+            float a = (float)Math.Clamp((ChangeFeed.Life - (now - e.Last)) / 0.6, 0.0, 1.0);
+            string text = ChangeFeed.Text(e);
+            var ts = ImGui.CalcTextSize(text);
+            var size = new Vector2(ts.X + Theme.S(32f), ts.Y + Theme.S(10f));
+            var p0 = ImGui.GetCursorScreenPos();
+            ImGui.PushID(li);
+            ImGui.InvisibleButton("##cfline", size);
+            bool hov = ImGui.IsItemHovered() && e.Where is not null;
+            bool clicked = ImGui.IsItemClicked() && e.Where is not null;
+            ImGui.PopID();
+            wdl.AddRectFilled(p0, p0 + size, Theme.U(hov ? Theme.Bg3 : Theme.Bg0, 0.9f * a), Theme.S(6f));
+            wdl.AddCircleFilled(p0 + new Vector2(Theme.S(13f), size.Y * 0.5f), Theme.S(5f), ((uint)(a * 255f) << 24) | (e.Color & 0x00FFFFFFu));
+            wdl.AddText(p0 + new Vector2(Theme.S(24f), Theme.S(5f)), Theme.U(Theme.Text, a), text);
+            if (hov) ImGui.SetTooltip(Loc.T("Click to fly there"));
+            if (clicked && e.Where is { } wpos)
+            {
+                cam.Position = wpos + new Vector3(0f, 25f, 55f);   // as F frames a selection: stand back ~60 m, slightly above
+                cam.LookAt(wpos);
+            }
+        }
+    }
+    ImGui.End();
+}
+
+// ---- Updater (Help menu) ------------------------------------------------------------------------------------------
+// Once, when the editor has settled: say how the last install went (the installer leaves a note), then - only if the
+// user switched it on - ask the server whether a newer release exists. --update-check forces a visible check (tests).
+void UpdateStartup()
+{
+    try
+    {
+        string rf = RefractorForge.Viewer.Updater.UpdateApplier.ResultFile;
+        if (File.Exists(rf))
+        {
+            string r = File.ReadAllText(rf).Trim();
+            File.Delete(rf);
+            // The staged release has done its job (or failed); either way it is the size of the editor - clear it.
+            RefractorForge.Viewer.Updater.UpdateApplier.CleanDownloads(Path.GetDirectoryName(rf)!);
+            if (r.StartsWith("ok")) Toast(string.Format(Loc.T("Updated to RefractorForge {0}. The previous version is kept in _previous."), RefractorForge.Viewer.Updater.UpdateVersion.Current));
+            else Toast(Loc.T("The update could not be installed; this is still the previous version. ") + r[Math.Min(r.Length, 7)..]);
+        }
+    }
+    catch { }
+    if (AppPrefs.UpdateCheckOnStart || args.Contains("--update-check")) updateFlow.StartCheck(manual: args.Contains("--update-check"));
+}
+
+// The notice in the top-right of the viewport: a newer release, its download, then the restart that installs it.
+// An automatic check that finds nothing (or cannot reach the server) shows nothing; one from the Help menu says so.
+void UpdateWindow(Vector2 topRight)
+{
+    var st = updateFlow.Now;
+    // test: --update-auto clicks Download and then Restart to update by itself (end-to-end checks, no person needed).
+    if (args.Contains("--update-auto"))
+    {
+        if (st == RefractorForge.Viewer.Updater.UpdateFlow.State.Available) updateFlow.StartDownload();
+        else if (st == RefractorForge.Viewer.Updater.UpdateFlow.State.Ready && updateFlow.Dismissed == false) { updateFlow.Dismissed = true; RestartToUpdate(); }
+    }
+    if (updateFlow.Dismissed || st == RefractorForge.Viewer.Updater.UpdateFlow.State.Idle) return;
+    if (!updateFlow.Manual && st is RefractorForge.Viewer.Updater.UpdateFlow.State.Checking
+                                 or RefractorForge.Viewer.Updater.UpdateFlow.State.UpToDate
+                                 or RefractorForge.Viewer.Updater.UpdateFlow.State.Failed) return;
+    ImGui.SetNextWindowPos(topRight + new Vector2(-Theme.S(12f), Theme.S(60f)), ImGuiCond.Always, new Vector2(1f, 0f));
+    bool open = true;
+    if (ImGui.Begin(Loc.TL("RefractorForge update") + "###rfupdate", ref open,
+                    ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoMove))
+    {
+        var offer = updateFlow.Offer;
+        switch (st)
+        {
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.Checking:
+                ImGui.TextUnformatted(Loc.T("Asking the update server..."));
+                break;
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.UpToDate:
+                ImGui.TextUnformatted(updateFlow.Message is { } um ? Loc.T(um)
+                    : string.Format(Loc.T("RefractorForge {0} is the latest release."), RefractorForge.Viewer.Updater.UpdateVersion.Current));
+                if (ImGui.Button(Loc.TL("Close"))) updateFlow.Dismissed = true;
+                break;
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.Available when offer is not null:
+                ImGui.TextUnformatted(string.Format(Loc.T("RefractorForge {0} is available (you have {1})."), offer.Version, RefractorForge.Viewer.Updater.UpdateVersion.Current));
+                ImGui.TextDisabled(string.Format(Loc.T("{0:0.#} MB, signed with the RefractorForge release key."), offer.Size / 1048576.0));
+                if (offer.Notes.Length > 0) ImGui.TextUnformatted(offer.Notes.Length > 160 ? offer.Notes[..157] + "..." : offer.Notes);
+                if (Theme.AccentButton(Loc.TL("Download"))) updateFlow.StartDownload();
+                ImGui.SameLine();
+                if (ImGui.Button(Loc.TL("Later"))) updateFlow.Dismissed = true;
+                break;
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.Downloading:
+                ImGui.TextUnformatted(string.Format(Loc.T("Downloading RefractorForge {0}..."), offer?.Version));
+                ImGui.ProgressBar((float)updateFlow.Progress, new Vector2(Theme.S(280f), 0f));
+                break;
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.Ready:
+                ImGui.TextUnformatted(string.Format(Loc.T("RefractorForge {0} is downloaded and verified."), offer?.Version));
+                ImGui.TextDisabled(Loc.T("Restarting installs it; your settings stay, and this version is kept in _previous."));
+                if (Theme.AccentButton(Loc.TL("Restart to update"))) RestartToUpdate();
+                ImGui.SameLine();
+                if (ImGui.Button(Loc.TL("Later"))) updateFlow.Dismissed = true;
+                break;
+            case RefractorForge.Viewer.Updater.UpdateFlow.State.Failed:
+                ImGui.TextUnformatted(Loc.T("No update was installed."));
+                if (updateFlow.Message is { } fm) Theme.Muted(fm.Length > 120 ? fm[..117] + "..." : fm);   // not TextDisabled: printf-style, and this text can hold a '%'
+                if (ImGui.Button(Loc.TL("Close"))) updateFlow.Dismissed = true;
+                break;
+        }
+    }
+    ImGui.End();
+    if (!open) updateFlow.Dismissed = true;
+}
+
+// Start the new version's installer and leave - through the same unsaved-work prompt as Exit, so a restart never
+// drops an edit. The installer waits for this process to end before it touches a file.
+void RestartToUpdate()
+{
+    if (!MayLeave(RestartToUpdate)) return;
+    try { updateFlow.LaunchInstaller(AppContext.BaseDirectory); }
+    catch (Exception ex) { Toast(Loc.T("Could not start the update: ") + ex.Message); return; }
+    exitConfirmed = true;
+    window.Close();
+}
+
+// ---- Moderation (Collab > Admin...) ---------------------------------------------------------------------------------
+// The relay enforces every restriction; the editor's part is to say so up front and not to let its own user make an
+// edit that the server will refuse (which would leave this copy different from everyone else's).
+
+// All moderation state belongs to one session: a new or dropped connection starts clean.
+void ModSync()
+{
+    if (ReferenceEquals(modFor, collab)) return;
+    modFor = collab;
+    myRestrictions = RefractorForge.Collab.Restriction.None;
+    adminUnlocked = false; adminMessage = ""; adminKeyInput = "";
+    adminRoster.Clear(); adminBans.Clear();
+}
+
+bool Restricted(RefractorForge.Collab.Restriction r)
+{
+    ModSync();
+    return collab is not null && r != RefractorForge.Collab.Restriction.None && (myRestrictions & r) != 0;
+}
+
+// True (with a toast) when an admin has restricted this - the caller stops.
+bool RefuseRestricted(RefractorForge.Collab.Restriction r)
+{
+    if (!Restricted(r)) return false;
+    Toast(string.Format(Loc.T("An admin has restricted {0} for you on this server."), RestrictionLabel(r & myRestrictions)));
+    return true;
+}
+
+string RestrictionLabel(RefractorForge.Collab.Restriction r)
+{
+    var parts = new List<string>();
+    if (r.HasFlag(RefractorForge.Collab.Restriction.Lighting)) parts.Add(Loc.T("lighting and lightmaps"));
+    if (r.HasFlag(RefractorForge.Collab.Restriction.Terrain)) parts.Add(Loc.T("terrain and painting"));
+    if (r.HasFlag(RefractorForge.Collab.Restriction.Objects)) parts.Add(Loc.T("objects and gameplay"));
+    if (r.HasFlag(RefractorForge.Collab.Restriction.LevelFiles)) parts.Add(Loc.T("level files and map upload"));
+    return parts.Count == 0 ? "-" : string.Join(", ", parts);
+}
+
+string FirstWire(IEditCommand c) => c is CompositeCommand cc ? (cc.Commands.FirstOrDefault() is { } f ? FirstWire(f) : "") : c.ToWire();
+
+// A line across the top of the viewport while this user is restricted, so nothing about it is a surprise.
+void RestrictionBanner(Vector2 vpMin, Vector2 vpMax)
+{
+    if (!Restricted((RefractorForge.Collab.Restriction)15)) return;
+    string text = string.Format(Loc.T("Restricted by an admin: {0}"), RestrictionLabel(myRestrictions));
+    var dl = ImGui.GetBackgroundDrawList();
+    var ts = ImGui.CalcTextSize(text);
+    var p0 = new Vector2((vpMin.X + vpMax.X - ts.X) * 0.5f - Theme.S(12f), vpMin.Y + Theme.S(52f));
+    var p1 = p0 + ts + new Vector2(Theme.S(24f), Theme.S(10f));
+    dl.AddRectFilled(p0, p1, Theme.U(Theme.Bg0, 0.9f), Theme.S(6f));
+    dl.AddRect(p0, p1, Theme.U(Theme.Warn), Theme.S(6f));
+    dl.AddText(p0 + new Vector2(Theme.S(12f), Theme.S(5f)), Theme.U(Theme.Warn), text);
+}
+
+void AdminWindow()
+{
+    ModSync();
+    if (collab is null) { showAdmin = false; return; }
+    if (!showAdmin) return;
+    ImGui.SetNextWindowSize(new Vector2(Theme.S(640f), Theme.S(400f)), ImGuiCond.FirstUseEver);
+    if (ImGui.Begin(Loc.TL("Server admin") + "###rfadmin", ref showAdmin, ImGuiWindowFlags.NoCollapse))
+    {
+        if (!adminUnlocked)
+        {
+            ImGui.PushTextWrapPos(0f);
+            ImGui.TextUnformatted(Loc.T("Enter the server's admin key to kick, ban or restrict people on this server. The key is set on the server (RF_ADMIN_KEY) and is not saved on this PC."));
+            ImGui.PopTextWrapPos();
+            ImGui.SetNextItemWidth(Theme.S(260f));
+            bool enter = InT(Loc.TL("Admin key"), ref adminKeyInput, 256, ImGuiInputTextFlags.Password | ImGuiInputTextFlags.EnterReturnsTrue);
+            if ((Theme.AccentButton(Loc.TL("Unlock")) || enter) && adminKeyInput.Length > 0)
+            {
+                collab.SendModeration(Message.Admin(adminKeyInput));
+                adminKeyInput = "";
+                adminMessage = Loc.T("Asking the server... (a server older than v0.36 does not answer)");
+            }
+        }
+        else
+        {
+            ImGui.PushTextWrapPos(0f);
+            Theme.Muted(Loc.T("A ticked box stops that person doing it; the server enforces it. Names are chosen by each user, so a ban is by address and lasts until you lift it or the server restarts."));
+            ImGui.PopTextWrapPos();
+            var cats = new[] { RefractorForge.Collab.Restriction.Lighting, RefractorForge.Collab.Restriction.Terrain,
+                               RefractorForge.Collab.Restriction.Objects, RefractorForge.Collab.Restriction.LevelFiles };
+            if (ImGui.BeginTable("##modusers", 8, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY,
+                                 new Vector2(0f, Theme.S(220f))))
+            {
+                foreach (var h in new[] { Loc.T("Name"), Loc.T("Address"), Loc.T("Map"), Loc.T("Lighting"), Loc.T("Terrain"), Loc.T("Objects"), Loc.T("Files"), "" })
+                    ImGui.TableSetupColumn(h);
+                ImGui.TableHeadersRow();
+                foreach (var u in adminRoster.ToList())
+                {
+                    bool me = u.Id == collab.ClientId;
+                    ImGui.PushID(u.Id);
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn(); ImGui.TextUnformatted(u.Name + (me ? Loc.T(" (you)") : u.Admin ? Loc.T(" (admin)") : ""));
+                    ImGui.TableNextColumn(); ImGui.TextUnformatted(u.Address);
+                    ImGui.TableNextColumn(); ImGui.TextUnformatted(u.Map);
+                    foreach (var c in cats)
+                    {
+                        ImGui.TableNextColumn();
+                        bool on = u.R.HasFlag(c);
+                        ImGui.BeginDisabled(me);
+                        if (ImGui.Checkbox("##" + c, ref on))
+                            collab.SendModeration(Message.Restrict(u.Id, RefractorForge.Collab.RestrictionText.ToWire(on ? u.R | c : u.R & ~c)));
+                        ImGui.EndDisabled();
+                    }
+                    ImGui.TableNextColumn();
+                    ImGui.BeginDisabled(me);
+                    if (ImGui.SmallButton(Loc.TL("Kick"))) collab.SendModeration(Message.Kick(u.Id));
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton(Loc.TL("Ban"))) collab.SendModeration(Message.Ban(u.Id));
+                    ImGui.EndDisabled();
+                    ImGui.PopID();
+                }
+                ImGui.EndTable();
+            }
+            if (adminBans.Count > 0)
+            {
+                Theme.Section(Loc.T("BANNED ADDRESSES"));
+                foreach (var b in adminBans.ToList())
+                {
+                    ImGui.PushID(b);
+                    ImGui.TextUnformatted(b); ImGui.SameLine();
+                    if (ImGui.SmallButton(Loc.TL("Unban"))) collab.SendModeration(Message.Unban(b));
+                    ImGui.PopID();
+                }
+            }
+        }
+        if (adminMessage.Length > 0) Theme.Muted(adminMessage);   // TextUnformatted: the server's words may hold a '%'
+    }
+    ImGui.End();
+}
+
+// One op another collaborator sent, into the change feed. `pending`: this copy is not in step with the server's map,
+// so the edit is held back from it and the line says so.
+void NoteRemoteChange(string clientId, string payload, bool pending)
+{
+    // An undo or a sync echo re-sends whole object states; only what actually differs from this copy is a change.
+    // (Held-back edits are not compared: this copy is not the server's map.)
+    if (!pending && so is not null && ChangeFeed.IsNoOp(payload, id => so.FindById(id) is { } o
+            ? (o.Template, new Vector3(o.Position.X, o.Position.Y, o.Position.Z), new Vector3(o.Rotation.X, o.Rotation.Y, o.Rotation.Z), o.Scale ?? 1f)
+            : null)) return;
+    string who = collab is not null && collab.Peers.TryGetValue(clientId, out var pr) ? pr.Name : "";
+    changeFeed.Note(clientId, who, PeerCol32(clientId), payload, RemoteChangeWhere(payload), pending, Environment.TickCount64 / 1000.0);
+}
+
+// Where an object edit happened, for "click to fly there": the position an ADD or MOVE carries, or the object's own
+// position for the rest (a DEL is noted before it is applied, so the object is still there). World-wide edits: none.
+Vector3? RemoteChangeWhere(string payload)
+{
+    var parts = payload.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    if (parts.Length < 2) return null;
+    try
+    {
+        if (parts[0] == "MOVE" && parts.Length > 2) { var v = Vec3.Parse(parts[2]); return new Vector3(v.X, v.Y, v.Z); }
+        if (parts[0] == "ADD" && parts.Length > 3) { var v = Vec3.Parse(parts[3]); return new Vector3(v.X, v.Y, v.Z); }
+        if (parts[0] is "DEL" or "ROT" or "SCALE" or "TPL" && so?.FindById(parts[1]) is { } o) return new Vector3(o.Position.X, o.Position.Y, o.Position.Z);
+    }
+    catch { }
+    return null;
 }
 
 // Transient confirmation shown in the status bar (and echoed to the console). Fades out over a few seconds.
@@ -9715,6 +10250,7 @@ void LightmapBakeProgress()
 
 void BakeObjectLightmaps()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (so is null || meshLib is null || heightmap is null) { Toast(Loc.T("Load a level with terrain first.")); return; }
     if (lmBaking) { Toast(Loc.T("A lightmap bake is already running.")); return; }
     // Realistic chosen as the quality: set up the traced solve and come back through here with it in place.
@@ -10210,6 +10746,7 @@ bool LevelHasLightmapPalette()
 // intensity) and the placed lights' colour in the ground texture - shown at once, and Save writes them all.
 void BakeAllLighting()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (heightmap is null) { Toast(Loc.T("Load a level with terrain first.")); return; }
     // Both bakes are background tasks with their own modal progress window, so they are CHAINED rather than
     // started together: the object lightmaps begin when the shadow bake finishes (see FinishShadowBake).
@@ -10747,64 +11284,67 @@ void OnRender(double dt)
         }
     }
 
-    // Collaboration presence: a coloured diamond at each peer's camera, and one over the object they have selected.
-    if (collab is not null && collab.Peers.Count > 0 && indicatorVao != 0)
+    // Collaboration presence, up close: each collaborator's camera, turned by their heading AND pitch, with a
+    // see-through cone along the way they are looking - so someone studying the ground or the treetops reads as such.
+    // A collaborator far enough away to be a speck is the overlay's flat badge instead (peerBadge: BuildUi runs before
+    // this pass, so the decision is this frame's), and their selection is framed by the overlay's brackets.
+    if (collab is not null && collab.Peers.Count > 0 && peerCamVao != 0)
     {
         gl.UseProgram(objProg);
         gl.Uniform3(uLightO, ld.X, ld.Y, ld.Z);
         gl.Uniform1(uUseTexO, 0); gl.Uniform1(uAlphaTestO, 0); gl.Uniform3(uTintO, 1f, 1f, 1f);
-        gl.BindVertexArray(indicatorVao);
-        int pidx = 0;
-        // Collect each peer's diamond centre + heading so we can draw the look-direction pointers in one line pass after.
-        var pointers = new System.Collections.Generic.List<(Vector3 At, float Heading, float Pitch, Vector3 Col, float Scale)>();
+        gl.BindVertexArray(peerCamVao);
+        var cones = new List<(Vector3[] P, Vector3 Col)>();
         foreach (var peer in collab.Peers.Values)
         {
-            var col = peerColors[pidx++ % peerColors.Length];
+            if (peerBadge.TryGetValue(peer.ClientId, out bool farAway) && farAway) continue;
+            var col = PeerCol(peer.ClientId);
             gl.Uniform3(uColorO, col.X, col.Y, col.Z);
-            // The diamond is yaw-rotated so its long (forward) axis aims along the peer's heading - paired with the
-            // pointer line below this makes the look direction obvious to everyone collaborating.
-            void PeerDiamond(Vector3 at, float scale, float heading)
-            {
-                var world = Matrix4x4.CreateScale(scale * 0.78f, scale * 1.6f, scale * 1.25f)
-                          * Matrix4x4.CreateRotationY(heading)
-                          * Matrix4x4.CreateTranslation(at.X, at.Y, at.Z);
-                var mvpM = world * cam.ViewProjection; var modelM = world;
-                unsafe { gl.UniformMatrix4(uMvpO, 1, false, (float*)&mvpM); gl.UniformMatrix4(uModelO, 1, false, (float*)&modelM); gl.DrawElements(PrimitiveType.Triangles, (uint)indicatorCount, DrawElementsType.UnsignedInt, (void*)0); }
-            }
-            // The "person" diamond floating at the peer's camera - screen-constant size (this one's the keeper).
-            var cur = new Vector3(peer.Cursor.X, peer.Cursor.Y, peer.Cursor.Z);
-            float ds = Math.Clamp(Vector3.Distance(cam.Position, cur) * 0.012f, 1.5f, 14f);
-            PeerDiamond(cur, ds, peer.Heading);
-            pointers.Add((cur, peer.Heading, peer.Pitch, col, ds));
-            // The marker over the object they have selected - same screen-constant sizing as the person, 20% bigger.
-            if (peer.SelectionId != "-" && so is not null && so.FindById(peer.SelectionId) is { } po)
-            {
-                var pp = new Vector3(po.Position.X, po.Position.Y + 4f, po.Position.Z);
-                PeerDiamond(pp, Math.Clamp(Vector3.Distance(cam.Position, pp) * 0.012f, 1.5f, 14f) * 1.2f, 0f);
-            }
+            var at = new Vector3(peer.Cursor.X, peer.Cursor.Y, peer.Cursor.Z);
+            // +Z of the mesh is where they look: pitch about X first (negative, so a positive pitch tilts the lens up),
+            // then heading about Y - the same forward as Camera.Forward.
+            var world = Matrix4x4.CreateScale(PeerMarkerScale(at))
+                      * Matrix4x4.CreateRotationX(-peer.Pitch) * Matrix4x4.CreateRotationY(peer.Heading)
+                      * Matrix4x4.CreateTranslation(at);
+            var mvpM = world * cam.ViewProjection; var modelM = world;
+            unsafe { gl.UniformMatrix4(uMvpO, 1, false, (float*)&mvpM); gl.UniformMatrix4(uModelO, 1, false, (float*)&modelM); gl.DrawElements(PrimitiveType.Triangles, (uint)peerCamCount, DrawElementsType.UnsignedInt, (void*)0); }
+            // The cone: from the lens to a far rectangle 3.5 body-widths out, 60 x 38 degrees - a nominal view, since
+            // a collaborator's real field of view is not sent.
+            Vector3 L(float x, float y, float z) => Vector3.Transform(new Vector3(x, y, z), world);
+            cones.Add((new[] { L(0f, 0f, 0.55f), L(-2.02f, -1.26f, 4.05f), L(2.02f, -1.26f, 4.05f), L(2.02f, 1.26f, 4.05f), L(-2.02f, 1.26f, 4.05f) }, col));
         }
-
-        // Look-direction pointer: ONE coloured line from each peer's diamond along the way they are actually
-        // looking - the full 3D camera forward, pitch included, so someone studying the ground or the treetops
-        // reads as such instead of as someone staring at the horizon. (A dimmed horizon reference line was tried
-        // alongside it and removed: it never moves, so it reads as a stuck second pointer.)
-        if (pointers.Count > 0)
+        if (cones.Count > 0 && coneProg != 0)
         {
-            gl.UseProgram(markerProg);
-            gl.UniformMatrix4(uMvpM, 1, false, ToFloats(cam.ViewProjection));
-            gl.BindVertexArray(gizmoVao);
-            gl.Uniform1(uSize, 1f);
-            gl.BindBuffer(BufferTargetARB.ArrayBuffer, gizmoVbo);
-            foreach (var (at, heading, pitch, col, scale) in pointers)
+            bool cullWas = gl.IsEnabled(EnableCap.CullFace);
+            gl.Disable(EnableCap.CullFace);              // seen from inside or out
+            gl.Enable(EnableCap.Blend);
+            gl.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+            gl.DepthMask(false);                         // see-through: it must not hide what is behind it
+            gl.UseProgram(coneProg);
+            gl.UniformMatrix4(uConeMvp, 1, false, ToFloats(cam.ViewProjection));
+            gl.BindVertexArray(coneVao);
+            gl.BindBuffer(BufferTargetARB.ArrayBuffer, coneVbo);
+            foreach (var (p, col) in cones)
             {
-                float cp2 = MathF.Cos(pitch);
-                var dir = new Vector3(cp2 * MathF.Sin(heading), MathF.Sin(pitch), cp2 * MathF.Cos(heading));   // Camera.Forward
-                var tip = at + dir * (scale * 3.4f);
-                float[] line = { at.X, at.Y, at.Z, tip.X, tip.Y, tip.Z };
-                gl.BufferData<float>(BufferTargetARB.ArrayBuffer, line, BufferUsageARB.DynamicDraw);
-                gl.Uniform3(uColor, col.X, col.Y, col.Z);
-                gl.DrawArrays(PrimitiveType.Lines, 0, 2);
+                var tri = new List<float>(36); var lines = new List<float>(48);
+                void Add(List<float> l, Vector3 v) { l.Add(v.X); l.Add(v.Y); l.Add(v.Z); }
+                for (int i = 1; i <= 4; i++)
+                {
+                    var a = p[i]; var b = p[i % 4 + 1];
+                    Add(tri, p[0]); Add(tri, a); Add(tri, b);
+                    Add(lines, p[0]); Add(lines, a); Add(lines, a); Add(lines, b);
+                }
+                gl.Uniform3(uConeColor, col.X, col.Y, col.Z);
+                gl.Uniform1(uConeAlpha, 0.16f);
+                gl.BufferData<float>(BufferTargetARB.ArrayBuffer, tri.ToArray(), BufferUsageARB.DynamicDraw);
+                gl.DrawArrays(PrimitiveType.Triangles, 0, 12);
+                gl.Uniform1(uConeAlpha, 0.85f);
+                gl.BufferData<float>(BufferTargetARB.ArrayBuffer, lines.ToArray(), BufferUsageARB.DynamicDraw);
+                gl.DrawArrays(PrimitiveType.Lines, 0, 16);
             }
+            gl.DepthMask(true);
+            gl.Disable(EnableCap.Blend);
+            if (cullWas) gl.Enable(EnableCap.CullFace);
         }
     }
 
@@ -10944,7 +11484,7 @@ void OnRender(double dt)
     imgui.Render();   // editor panels, drawn over the 3D viewport
     // --shot <file.png>: write the finished frame (viewport and panels) to a file a few seconds after the editor is
     // up, for checking a window's layout without a person at the screen. A screen capture of a GPU window is black.
-    if (shotPath is not null && steadyLogged && (!args.Contains("--bake-rl-objects") || shotBakeDone) && ++shotFrames == 240) SaveFramePng(shotPath);
+    if (shotPath is not null && steadyLogged && (!args.Contains("--bake-rl-objects") || shotBakeDone) && ++shotFrames == shotAt) SaveFramePng(shotPath);
 }
 
 // ===========================================================================
@@ -11214,6 +11754,8 @@ bool IconTool(int idx, System.Action<ImDrawListPtr, Vector2, float, uint> glyph,
 // handler keeps working unchanged; only the active mapper's controls show.
 void SetMapper(int m)
 {
+    // Terrain, Material, Surface and Growth all paint the ground: closed while an admin has restricted terrain.
+    if (m is 0 or 1 or 3 or 4 && RefuseRestricted(RefractorForge.Collab.Restriction.Terrain)) return;
     mapper = m;
     roadMode = false; measureMode = false;
     paintShowObjects = false;              // every visit to a paint mapper starts with a clear view of the ground
@@ -13176,6 +13718,7 @@ int? RlTileSize()
 
 void BakeRealisticLighting()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (heightmap is null || so is null || meshLib is null) { Toast(Loc.T("Load a level with terrain first.")); return; }
     if (rlBaking || lmBaking || sbBaking) { Toast(Loc.T("A lighting bake is already running.")); return; }
 
@@ -13243,6 +13786,7 @@ string RlV(Vector3 v) => string.Format(System.Globalization.CultureInfo.Invarian
 // keeps whatever it has. The colours the maps were solved against are written with them, or the maps would not match.
 void BakeRealisticObjects()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (rlBaking || sbBaking) { Toast(Loc.T("A lighting bake is already running.")); return; }
     var ground = RlGroundSource();
     var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -14397,6 +14941,7 @@ void LightingNightBakeSection()
 // One button, three stages, each on a worker with progress: pools -> object lightmaps -> glows.
 void BakeNightLighting()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (heightmap is null) { Toast(Loc.T("Load a level with terrain first.")); return; }
     if (nbStage != 0 || lmBaking || sbBaking) { Toast(Loc.T("A bake is already running.")); return; }
     if (lightRig.Lights.Count(l => l.Enabled) == 0) { Toast(Loc.T("Place at least one light first.")); return; }
@@ -16837,15 +17382,20 @@ void EnvironmentPanel()
     // texture-heavy map draws on a GPU that shares system memory. Full is the default - a remastered map's art is
     // usually the reason for opening it - and the load log always states what it cost.
     Theme.Section(Loc.T("PERFORMANCE"));
-    int texIdx = AppPrefs.ObjectTextureCap switch { 512 => 3, 1024 => 2, 2048 => 1, _ => 0 };
+    // Auto is the first entry and the default: the cap follows the RAM fitted in this PC (8 GB or less -> 512,
+    // up to 16 GB -> 1024, more -> Full). Picking a size by hand turns Auto off; picking Auto turns it back on.
+    long texRam = TextureDetailAuto.InstalledRamBytes();
+    int texIdx = AppPrefs.ObjectTextureAuto ? 0 : AppPrefs.ObjectTextureCap switch { 512 => 4, 1024 => 3, 2048 => 2, _ => 1 };
+    string texAuto = TextureDetailAuto.AutoLabel(texRam, Loc.T("Auto"), Loc.T("Full"));   // its choice first: a closed combo cuts the end off
     ImGui.SetNextItemWidth(150f);
-    if (CboZ(Loc.TL("Object texture detail"), ref texIdx, "Full (map's own)\0" + "2048\0" + "1024\0" + "512\0"))
+    if (CboZ(Loc.TL("Object texture detail"), ref texIdx, texAuto + "\0" + "Full (map's own)\0" + "2048\0" + "1024\0" + "512\0"))
     {
-        AppPrefs.ObjectTextureCap = texIdx switch { 3 => 512, 2 => 1024, 1 => 2048, _ => 0 };
+        AppPrefs.ObjectTextureAuto = texIdx == 0;
+        if (texIdx > 0) AppPrefs.ObjectTextureCap = texIdx switch { 4 => 512, 3 => 1024, 2 => 2048, _ => 0 };
         AppPrefs.Save();
         Toast(Loc.T("Applies next time a level is loaded."));
     }
-    Theme.Tip(Loc.T("Largest object texture handed to the GPU. Full keeps the map's own art.\nLower it if a texture-heavy map fails to draw - a few hundred 2048-4096\ntextures run to several GB, and a GPU sharing system memory can run out.\nNothing on disk is changed. Applies on the next level load."));
+    Theme.Tip(Loc.T("Largest object texture handed to the GPU. Full keeps the map's own art.\nAuto picks it from the RAM in this PC: 8 GB or less 512, up to 16 GB 1024, more Full.\nLower it if a texture-heavy map fails to draw - a few hundred 2048-4096\ntextures run to several GB, and a GPU sharing system memory can run out.\nNothing on disk is changed. Applies on the next level load."));
 
     ImGui.Separator();
     // Terrain paint alignment: move/zoom the ground texture until it sits on the terrain it belongs to.
@@ -17751,12 +18301,16 @@ void OnLocalEdit(IEditCommand cmd)
 {
     sessionDirty = true;                             // every committed edit, local or a peer's, is work to keep
     if (collab is null || applyingRemote) return;   // an inbound edit must not be echoed back out
+    // An edit an admin has restricted would be refused by the server and leave this copy unlike everyone else's:
+    // it is taken back (next frame, unsent) and the user told why.
+    if (RefuseRestricted(RefractorForge.Collab.Moderation.CategoryOf(FirstWire(cmd)))) { restrictedUndo++; return; }
     BroadcastEdit(cmd, undo: false);
 }
 
 void BroadcastEdit(IEditCommand cmd, bool undo)
 {
-    if (collab is null) return;
+    if (collab is null || suppressBroadcast) return;
+    if (cmd is not CompositeCommand && Restricted(RefractorForge.Collab.Moderation.CategoryOf(cmd.ToWire()))) return;   // the server would refuse it
     if (cmd is CompositeCommand cc) { foreach (var part in cc.Commands) BroadcastEdit(part, undo); return; }
     var wire = cmd.ToWire();
     int v = wire.IndexOf(' ');
@@ -18566,6 +19120,7 @@ void FinishMapSyncDownload()
 void MapSyncUpload()
 {
     if (collab?.Sync is not { } msync || so is null) return;
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.LevelFiles)) return;   // an admin has restricted uploads
     if (mapSyncState is 1 or 4) { Toast(Loc.T("Still catching up with the server - try again in a moment.")); return; }
     if (mapSyncState == 2)
     {
@@ -18784,6 +19339,10 @@ void CollabDrain()
         // The base level archive - what map everyone is standing on - is not document state, and a transfer of
         // it is hundreds of MB that must not touch the undo stack or the object list. CollabSession owns it.
         if (collab.HandleBaseMessage(m)) continue;
+        // The change feed: an edit somebody else made - noted here, before the in-step check below, so one held back
+        // from this copy still says so (and before it is applied, so a deleted object's place is still known).
+        if (m.Type == MsgType.Op && m.Args.Length > 1 && m.Args[1] != collab.ClientId && AppPrefs.ChangeNotifications)
+            NoteRemoteChange(m.Args[1], m.Payload, collab.Sync is not null && mapSyncState is 1 or 2 or 4);
         // A server map this copy keeps in step (collab.Sync). The replica has already taken this line; whether the
         // OPEN map takes it too depends on where the comparison stands.
         if (collab.Sync is { } syncR)
@@ -18830,7 +19389,9 @@ void CollabDrain()
                 {
                 if (pverb == "OBJMESH") { if (ApplyWorldOp(pverb, payload)) changed = true; }
                 else if (ApplyWorldOp(pverb, payload)) { }
-                else if (so is not null)
+                // Only a well-formed object edit is parsed as one: EditWire.Parse forgives a leading space, so " DEL o1"
+                // (a line the relay never understood) used to delete o1 here all the same.
+                else if (so is not null && EditWire.IsObjectOp(payload))
                 {
                     try
                     {
@@ -18889,6 +19450,39 @@ void CollabDrain()
                 }
                 break;
             case MsgType.Leave: collab.Peers.Remove(m.Args[0]); break;
+            // ---- moderation (a central relay with an admin key) ----
+            case MsgType.AdminOk:
+                ModSync(); adminUnlocked = true; adminMessage = Loc.T("Unlocked: you are an admin on this server.");
+                break;
+            case MsgType.AdminNo:
+                ModSync(); adminMessage = m.Payload;
+                if (!showAdmin) Toast(m.Payload);
+                break;
+            case MsgType.Perms when m.Args[0] == collab.ClientId:
+            {
+                ModSync();
+                var mine = RefractorForge.Collab.RestrictionText.Parse(m.Args[1]);
+                if (mine != myRestrictions)
+                    Toast(mine == RefractorForge.Collab.Restriction.None ? Loc.T("An admin has lifted your restrictions on this server.")
+                          : string.Format(Loc.T("An admin has restricted {0} for you on this server."), RestrictionLabel(mine)));
+                myRestrictions = mine;
+                break;
+            }
+            case MsgType.Denied:
+                Toast(string.Format(Loc.T("An admin has restricted {0} for you - that change was not sent."),
+                                    RestrictionLabel(RefractorForge.Collab.RestrictionText.Parse(m.Args[0]))));
+                break;
+            case MsgType.ModList: adminRosterBuilding = new(); adminBansBuilding = new(); break;
+            case MsgType.ModUser:
+                adminRosterBuilding?.Add((m.Args[0], m.Args[1], m.Args[2], RefractorForge.Collab.RestrictionText.Parse(m.Args[3]), m.Args[4] == "1", m.Payload));
+                break;
+            case MsgType.ModBan: adminBansBuilding?.Add(m.Args[0]); break;
+            case MsgType.ModEnd:
+                ModSync();
+                if (adminRosterBuilding is not null) adminRoster = adminRosterBuilding;
+                if (adminBansBuilding is not null) adminBans = adminBansBuilding;
+                adminRosterBuilding = null; adminBansBuilding = null;
+                break;
             case MsgType.Error: collab.Stop(); collab = null; changed = true; break;          // socket dropped
         }
     }
@@ -19826,6 +20420,20 @@ void MinimapPanel()
         if (showControlPoints)
             foreach (var cp in gameplayEdit.ControlPoints)
             { var d = MmPt(cp.Position.X, cp.Position.Z); dl.AddCircleFilled(d, 4.5f, ImGui.GetColorU32(new Vector4(0.3f, 0.85f, 1f, 1f))); dl.AddCircle(d, 4.5f, black, 0, 1.6f); }
+        // Everyone else connected: the same marker as yours (dot + heading line) in their colour, with their name when
+        // the mouse is on it. Drawn first so your own yellow one stays on top.
+        if (collab is not null)
+            foreach (var peer in collab.Peers.Values)
+            {
+                uint pc32 = PeerCol32(peer.ClientId);
+                var pm = MmPt(peer.Cursor.X, peer.Cursor.Z);
+                dl.AddLine(pm, pm + new Vector2(MathF.Sin(peer.Heading), -MathF.Cos(peer.Heading)) * 11f, pc32, 2f);   // +Z is up in the image
+                dl.AddCircleFilled(pm, 4f, pc32);
+                dl.AddCircle(pm, 4f, black, 0, 1.5f);
+                // TextUnformatted, never SetTooltip(name): SetTooltip is printf-style and a name comes off the network.
+                if (ImGui.IsItemHovered() && Vector2.Distance(ImGui.GetMousePos(), pm) < 7f)
+                { ImGui.BeginTooltip(); ImGui.TextUnformatted(peer.Name); ImGui.EndTooltip(); }
+            }
         // The minimap image reads with +Z (north) at the top, so the camera marker's vertical axis is flipped
         // from world Z (v = 1 - Z/ws); X maps straight across.
         float u = Math.Clamp(cam.Position.X / ws, 0f, 1f), v = 1f - Math.Clamp(cam.Position.Z / ws, 0f, 1f);
@@ -19899,6 +20507,7 @@ void BuildUi()
             if (ImGui.MenuItem(Loc.TL("Save as SSM Patch (server-side only)..."), null, false, so is not null && rfaList.Length > 0)) DoSavePatch(serverSideOnly: true);
             Theme.Tip(Loc.T("A server-side-mod patch: only gameplay .con files, no textures/sounds. Drop it in the server's levels folder - clients need nothing."));
             if (ImGui.MenuItem(Loc.TL("Auto-backup on save"), null, autoBackup)) autoBackup = !autoBackup;
+            Theme.Tip(Loc.T("Copy the level to %APPDATA%\\RefractorForge\\Backups before each save.\nThe newest 3 backups of each map are kept; older ones are deleted."));
             if (ImGui.MenuItem(Loc.TL("Import .obj..."), null, false, meshLib is not null && so is not null)) DoImportObj();
             if (ImGui.MenuItem(Loc.TL("Import treeMesh.rfa..."), null, false, meshLib is not null && so is not null)) DoImportTreeMesh();
             if (ImGui.MenuItem(Loc.TL("Play .bik video..."))) DoPlayBik();
@@ -20187,7 +20796,8 @@ void BuildUi()
 
                     if (!collab.BaseBusy && !collab.BaseStored && collab.BaseMismatch is null
                         && OpenLevelArchive() is not null
-                        && ImGui.MenuItem(Loc.TL("Upload my map so others can get it")))
+                        && ImGui.MenuItem(Loc.TL("Upload my map so others can get it"))
+                        && !RefuseRestricted(RefractorForge.Collab.Restriction.LevelFiles))
                         collab.UploadBase(OpenLevelArchive()!);
                 }
 
@@ -20213,18 +20823,32 @@ void BuildUi()
 
                 ImGui.Separator();
                 ImGui.MenuItem(string.Format(Loc.T("{0} peer(s) connected"), collab.Peers.Count), null, false, false);
-                int pmi = 0;
                 foreach (var peer in collab.Peers.Values)
                 {
-                    var pc = peerColors[pmi % peerColors.Length];
+                    var pc = PeerCol(peer.ClientId);
                     ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(pc.X, pc.Y, pc.Z, 1f));
-                    if (ImGui.MenuItem(string.Format(Loc.T("  {0}   (jump to)"), peer.Name))) cam.Position = new Vector3(peer.Cursor.X, peer.Cursor.Y, peer.Cursor.Z);
+                    // Over their shoulder, looking their way - not inside their camera marker and its cone.
+                    if (ImGui.MenuItem(string.Format(Loc.T("  {0}   (jump to)"), peer.Name)))
+                    {
+                        cam.Position = PeerVisuals.JumpBehind(new Vector3(peer.Cursor.X, peer.Cursor.Y, peer.Cursor.Z), peer.Heading, peer.Pitch, 8f);
+                        cam.Yaw = peer.Heading; cam.Pitch = peer.Pitch;
+                    }
                     ImGui.PopStyleColor();
-                    pmi++;
                 }
                 ImGui.Separator();
+                // Moderation is the central relay's; a session this editor hosts (or the AI bridge) has none.
+                if (!collab.IsHost && !collab.LocalOnly && ImGui.MenuItem(Loc.TL("Admin..."))) showAdmin = true;
                 if (ImGui.MenuItem(Loc.TL("Disconnect"))) { collab.Stop(); collab = null; }
             }
+            // The bottom-left feed of what others change. Remembered, and on by default.
+            ImGui.Separator();
+            if (ImGui.MenuItem(Loc.TL("Change notifications"), null, AppPrefs.ChangeNotifications))
+            {
+                AppPrefs.ChangeNotifications = !AppPrefs.ChangeNotifications;
+                AppPrefs.Save();
+                if (!AppPrefs.ChangeNotifications) changeFeed.Clear();
+            }
+            Theme.Tip(Loc.T("Show a line in the bottom-left of the viewport when someone else\nchanges the map (\"sam moved 3 objects\"). Click a line to fly there."));
             ImGui.EndMenu();
         }
         if (ImGui.BeginMenu(Loc.TL("View")))
@@ -20278,7 +20902,21 @@ void BuildUi()
             }
             ImGui.EndMenu();
         }
-        if (ImGui.BeginMenu(Loc.TL("Help"))) { if (ImGui.MenuItem(Loc.TL("User Guide / Controls"))) showHelp = true; ImGui.Separator(); ImGui.MenuItem(Loc.TL("RefractorForge"), null, false, false); ImGui.EndMenu(); }
+        if (ImGui.BeginMenu(Loc.TL("Help")))
+        {
+            if (ImGui.MenuItem(Loc.TL("User Guide / Controls"))) showHelp = true;
+            ImGui.Separator();
+            // Off by default: until it is switched on the editor never contacts the update server by itself.
+            if (ImGui.MenuItem(Loc.TL("Check for updates on start"), null, AppPrefs.UpdateCheckOnStart))
+            { AppPrefs.UpdateCheckOnStart = !AppPrefs.UpdateCheckOnStart; AppPrefs.Save(); }
+            Theme.Tip(Loc.T("Off by default. When on, RefractorForge asks the update server once at start\nwhether a newer release exists. Nothing is downloaded or installed without your click,\nand only releases signed with the RefractorForge release key are accepted."));
+            if (ImGui.MenuItem(Loc.TL("Check for updates now"), null, false, !updateFlow.Busy)) updateFlow.StartCheck(manual: true);
+            ImGui.Separator();
+            ImGui.MenuItem(RefractorForge.Viewer.Updater.UpdateVersion.Current == "dev"
+                ? Loc.T("RefractorForge (developer build)")
+                : "RefractorForge " + RefractorForge.Viewer.Updater.UpdateVersion.Current, null, false, false);
+            ImGui.EndMenu();
+        }
         ImGui.EndMainMenuBar();
     }
     if (menuH <= 0) menuH = ImGui.GetFrameHeight();
@@ -20482,24 +21120,13 @@ void BuildUi()
         dragTemplate = null;
     }
 
-    // Collaboration: floating name labels at each peer's position (projected to screen, peer colour).
-    if (collab is not null && collab.Peers.Count > 0)
-    {
-        var dl = ImGui.GetBackgroundDrawList();   // world overlay: over the 3D scene but UNDER all UI chrome (panels/minimap/modals)
-        var vp = cam.ViewProjection;
-        var fbp = window.FramebufferSize;
-        int pli = 0;
-        foreach (var peer in collab.Peers.Values)
-        {
-            var col = peerColors[pli++ % peerColors.Length];
-            uint c32 = ImGui.GetColorU32(new Vector4(col.X, col.Y, col.Z, 1f));
-            var clip = Vector4.Transform(new Vector4(peer.Cursor.X, peer.Cursor.Y + 6f, peer.Cursor.Z, 1f), vp);
-            if (clip.W <= 1e-4f) continue;                       // behind the camera
-            float sx = (clip.X / clip.W * 0.5f + 0.5f) * fbp.X;
-            float sy = (1f - (clip.Y / clip.W * 0.5f + 0.5f)) * fbp.Y;
-            dl.AddText(new Vector2(sx + 8f, sy - 8f), c32, peer.Name);
-        }
-    }
+    // Collaboration: who is where. Name labels, the flat badge for someone far away, an arrow at the edge for someone
+    // out of view, brackets round what each of them has selected - and the feed of what they just changed.
+    if (collab is not null && collab.Peers.Count > 0) PeerOverlay(new Vector2(leftW, top), new Vector2(W - rightW, H - statusH));
+    if (collab is not null && AppPrefs.ChangeNotifications) ChangeFeedWindow(new Vector2(leftW, top), new Vector2(W - rightW, H - statusH));
+    UpdateWindow(new Vector2(W - rightW, top));
+    RestrictionBanner(new Vector2(leftW, top), new Vector2(W - rightW, H - statusH));
+    AdminWindow();
 
     NewMapModal();      // top-level scope here: all panels' Begin/End are balanced, so the popups nest cleanly
     SavePrefabModal();
@@ -22399,7 +23026,7 @@ void ModelBrowserWindow()
 
     if (mb.Error.Length > 0) ImGui.TextColored(Theme.Danger, Ellipsize(mb.Error, ImGui.GetContentRegionAvail().X));
     else ImGui.TextDisabled(mb.Status);
-    if (mb.Error.Length > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(mb.Error);
+    if (mb.Error.Length > 0 && ImGui.IsItemHovered()) { ImGui.BeginTooltip(); ImGui.TextUnformatted(mb.Error); ImGui.EndTooltip(); }   // an error text may hold a '%'
     ImGui.End();
 }
 
@@ -23525,6 +24152,7 @@ void GoToIssue(RefractorForge.Formats.Validation.LevelIssue it)
 // by its RATIO to the surrounding ground rather than by absolute brightness.
 void BakeLightsToGround()
 {
+    if (RefuseRestricted(RefractorForge.Collab.Restriction.Lighting)) return;   // an admin has restricted lighting
     if (heightmap is null || atlasCpu is null || lightRig.Lights.Count == 0) return;
 
     var enabled = lightRig.Lights.Count(l => l.Enabled && l.Intensity > 0f && l.Radius > 0f);

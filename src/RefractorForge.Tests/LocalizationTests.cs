@@ -53,6 +53,16 @@ public class LocalizationTests
     }
 
     [Fact]
+    public void A_collaborators_name_never_reaches_imgui_as_a_format_string()
+    {
+        // ImGui.NET hands SetTooltip's text straight to the native printf-style igSetTooltip, and a name comes off the
+        // network unchecked: a collaborator called "a%sb" crashed anyone who hovered their minimap dot. Names go
+        // through TextUnformatted.
+        var src = ProgramCs();
+        Assert.DoesNotMatch(new Regex(@"SetTooltip\([^;]*\.Name\b"), src);
+    }
+
+    [Fact]
     public void Imgui_hash_discards_everything_before_a_triple_hash()
     {
         // This is WHY a translated modal title breaks the id: only the text from ### onwards is hashed.

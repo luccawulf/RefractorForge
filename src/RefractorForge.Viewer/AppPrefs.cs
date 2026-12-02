@@ -33,6 +33,28 @@ public static class AppPrefs
     /// either way so the number is never a guess.</summary>
     public static int ObjectTextureCap { get; set; } = 0;
 
+    /// <summary>Auto = the cap follows the RAM fitted in this PC (<see cref="TextureDetailAuto"/>) instead of
+    /// <see cref="ObjectTextureCap"/>. On by default, so a PC with 8 GB opens a remastered map at 512 without its
+    /// owner having to know the setting exists; picking a size by hand turns it off.</summary>
+    public static bool ObjectTextureAuto { get; set; } = true;
+
+    /// <summary>The cap this PC draws with: Auto's choice for <paramref name="ramBytes"/>, or the size picked by hand.</summary>
+    public static int EffectiveObjectTextureCap(long ramBytes) =>
+        ObjectTextureAuto ? TextureDetailAuto.CapForRam(ramBytes) : ObjectTextureCap;
+
+    /// <summary>Whether a prefs file decides Auto. A file from before Auto existed has no flag: a size in it was
+    /// picked by hand and stays, but its 0 (Full) was also the old default and cannot be told from a choice, so it
+    /// becomes Auto - which on a PC with more than 16 GB is Full anyway.</summary>
+    public static bool AutoFromSaved(bool? savedAuto, int? savedCap) => savedAuto ?? (savedCap ?? 0) == 0;
+
+    /// <summary>The bottom-left feed that says when someone else changes the map while collaborating. On by default;
+    /// the Collab menu turns it off.</summary>
+    public static bool ChangeNotifications { get; set; } = true;
+
+    /// <summary>Help > Check for updates on start. OFF by default: until the user turns it on, the editor never
+    /// contacts the update server by itself.</summary>
+    public static bool UpdateCheckOnStart { get; set; } = false;
+
     /// <summary>The always-on relay this editor connects to: address, port, display name and join password.
     /// A central server is by definition the same one every time, so typing its address on every connect is
     /// pure friction - and a password nobody can remember is a password everybody works around.
@@ -69,7 +91,9 @@ public static class AppPrefs
                                int? ObjectTextureCap = null, string? CentralServerAddress = null,
                                int? CentralServerPort = null, string? CentralServerPassword = null,
                                string? CentralServerName = null, string? MapDownloadDir = null,
-                               string? PendingRejoinMap = null, string? PolyPizzaApiKey = null);
+                               string? PendingRejoinMap = null, string? PolyPizzaApiKey = null,
+                               bool? ObjectTextureAuto = null, bool? ChangeNotifications = null,
+                               bool? UpdateCheckOnStart = null);
 
     /// <summary>Load persisted preferences. Call once at startup, BEFORE the level load block reads them.</summary>
     public static void Load()
@@ -82,6 +106,9 @@ public static class AppPrefs
             if (d.LayerBaseMap is bool b) LayerBaseMap = b;
             if (d.GroundCamera is bool c) GroundCamera = c;
             if (d.ObjectTextureCap is int t) ObjectTextureCap = t;
+            ObjectTextureAuto = AutoFromSaved(d.ObjectTextureAuto, d.ObjectTextureCap);
+            if (d.ChangeNotifications is bool cnf) ChangeNotifications = cnf;
+            if (d.UpdateCheckOnStart is bool ucs) UpdateCheckOnStart = ucs;
             if (d.CentralServerAddress is string ca) CentralServerAddress = ca;
             if (d.CentralServerPort is int cp && cp > 0 && cp <= 65535) CentralServerPort = cp;
             if (d.CentralServerPassword is string cw) CentralServerPassword = cw;
@@ -100,7 +127,7 @@ public static class AppPrefs
             Directory.CreateDirectory(Dir);
             File.WriteAllText(FilePath, JsonSerializer.Serialize(new Data(ResolveInheritedMods, LayerBaseMap, GroundCamera, ObjectTextureCap,
                     CentralServerAddress, CentralServerPort, CentralServerPassword, CentralServerName, MapDownloadDir,
-                    PendingRejoinMap, PolyPizzaApiKey),
+                    PendingRejoinMap, PolyPizzaApiKey, ObjectTextureAuto, ChangeNotifications, UpdateCheckOnStart),
                 new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }

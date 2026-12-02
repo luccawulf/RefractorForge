@@ -44,6 +44,27 @@ public static class MarkerMeshes
     }
 
     /// <summary>
+    /// What another collaborator looks like up close: a camera body with a lens, looking down +Z. The viewer turns
+    /// it by the peer's heading and pitch, scales it to stay a readable size on screen, and starts their view cone
+    /// at the lens - so the lens is the +Z extreme, on the axis. Body 1.0 wide, 0.7 tall, 0.85 deep; the lens an
+    /// octagon of radius 0.22 standing 0.3 proud of the front.
+    /// </summary>
+    public static (float[] Verts, uint[] Indices) PeerCamera()
+    {
+        var v = new List<float>();
+        var f = new List<uint>();
+        Extrude(v, f, new (float, float)[] { (-0.5f, -0.35f), (0.5f, -0.35f), (0.5f, 0.35f), (-0.5f, 0.35f) }, -0.6f, 0.25f);
+        var lens = new (float X, float Y)[8];
+        for (int i = 0; i < lens.Length; i++)
+        {
+            float t = (i + 0.5f) / lens.Length * MathF.PI * 2f;
+            lens[i] = (MathF.Cos(t) * 0.22f, MathF.Sin(t) * 0.22f);
+        }
+        Extrude(v, f, lens, 0.25f, 0.55f);
+        return (v.ToArray(), f.ToArray());
+    }
+
+    /// <summary>
     /// Extrude one CONVEX outline between two Z planes: two fan caps plus a wall per edge. Convex because the caps
     /// are fans; the winding is normalised here, so a caller may give its points either way round.
     /// The walls carry their own vertices, which is what keeps the silhouette edge sharp instead of rounding it off

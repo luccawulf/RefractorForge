@@ -489,6 +489,10 @@ sealed class CollabSession
         SendLine(Message.Op(0, ClientId, ++_opId, wire).Encode());
     }
 
+    /// <summary>A moderation line (ADMIN, KICK, BAN, UNBAN, RESTRICT) to the central relay. A hosted or local session
+    /// has no moderation; the Admin panel is only offered on a central relay.</summary>
+    public void SendModeration(Message m) => SendLine(m.Encode());
+
     public void SendPresence(string selectionId, Vec3 cursor, float heading = 0f, float pitch = 0f)
         => SendLine(Message.Presence(ClientId, Name, string.IsNullOrEmpty(selectionId) ? "-" : selectionId, cursor, heading, pitch).Encode());
 

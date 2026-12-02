@@ -28,7 +28,9 @@ $stage   = Join-Path $distDir "RefractorForge-$Version"
 Write-Host "== building =="
 dotnet build -c Release --nologo | Out-Null          # produces the ordinary output we copy content from
 if (Test-Path $pubDir) { Remove-Item $pubDir -Recurse -Force }
-dotnet publish $proj -c Release -p:PublishProfile=Beta --nologo | Out-Null
+# The release tag goes INTO the exe: the in-editor updater compares it with the server's latest.json, and an
+# unstamped build counts as a developer build that never updates itself.
+dotnet publish $proj -c Release -p:PublishProfile=Beta "-p:InformationalVersion=$Version" --nologo | Out-Null
 
 Write-Host "== staging =="
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
